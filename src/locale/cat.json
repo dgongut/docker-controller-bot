@@ -492,6 +492,8 @@
   "button_settings_update_every": "⏱️ - Cada $1 h",
   "button_settings_update_at_times": "🕓 - A hores fixes",
   "button_settings_update_time_add": "➕ - Afegir hora",
+  "button_settings_update_time_type": "✏️ - Escriure una altra hora",
+  "settings_pick_time_help": "Toca una hora per afegir-la, i un altre cop per treure-la. Per a una hora amb minuts, com 04:30, o un cron, escriu-la.",
   "button_settings_update_time_remove": "🗑️ - Treure · $1",
   "settings_row_containers": "📦 - Per contenidor",
   "settings_containers_title": "📦 <b>Actualitzacions per contenidor</b>",
