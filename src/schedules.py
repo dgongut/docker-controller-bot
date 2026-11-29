@@ -406,6 +406,8 @@ def close(user_id, state):
 	forget_state(user_id)
 	if state.get("prompt"):
 		core.delete_message(state["prompt"])
+	# The task or the menu shown next goes back to where this was opened from.
+	core.hand_over_start_menu(core.get_reply_chat_id(), state.get("origin"))
 
 
 def answer_button(text, value):
@@ -536,9 +538,14 @@ def ask_next(user_id, state, error_key=None):
 
 def start(user_id, state):
 	"""Opens a question, closing the one this user had open: one at a time."""
+	# Where this question was opened from, for the menu that follows its
+	# answer. Read before closing the one that was open, which leaves its own
+	# behind, and that one is not this question's.
+	state["origin"] = core.pending_start_origin()
 	previous = load_state(user_id)
 	if previous:
 		close(user_id, previous)
+	core.withdraw_start_menu()
 	if state["asking"]:
 		ask(user_id, state)
 	else:

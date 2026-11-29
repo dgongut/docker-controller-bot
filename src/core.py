@@ -48,7 +48,7 @@ from i18n import get_text, language
 from logger import debug, error, warning
 from message_queue import MessageQueue
 
-VERSION = "5.6.0"
+VERSION = "5.6.1"
 
 _unmute_timer = None
 _mute_lock = threading.Lock()  # Lock for thread-safe mute timer operations
@@ -150,6 +150,7 @@ def clear_reply_context():
 	"""Clears the context so a reused worker thread does not inherit it"""
 	_reply_context.chat_id = None
 	_reply_context.thread_id = None
+	_reply_context.start_menu = None
 
 def get_reply_chat_id():
 	"""Chat the bot must answer in, or TELEGRAM_GROUP outside of a handler"""
@@ -3381,6 +3382,9 @@ def save_text_input_state(user_id, field, delete_message_id, back_to="main"):
 		"field": field,
 		"deleteMessage": delete_message_id,
 		"back_to": back_to,
+		# The screen of /start the question was reached from, for the menu
+		# that follows the answer.
+		"origin": pending_start_origin(),
 	}))
 
 def load_text_input_state(user_id):
@@ -3671,6 +3675,7 @@ def send_start_menu():
 
 def render_start_menu(chat_id, message_id):
 	"""Repaints an open menu back to its first screen."""
+	leave_command_menu(chat_id, message_id)
 	text, markup = build_start_menu()
 	edit_message_text(text, chat_id, message_id, reply_markup=markup)
 
@@ -3680,8 +3685,151 @@ def render_start_category(chat_id, message_id, key):
 	if not built:
 		warning(f"Unknown start menu category: {key}")
 		return
+	leave_command_menu(chat_id, message_id)
 	text, markup = built
 	edit_message_text(text, chat_id, message_id, reply_markup=markup)
+
+
+# --- THE WAY BACK TO /start -----------------------------------------------
+#
+# A command opened from /start takes the menu's own message instead of a new
+# one, and remembers which screen it came from. Every keyboard painted on that
+# message afterwards gets a Back to that screen, added where messages are sent
+# and edited rather than in each of the builders. A command typed by hand goes
+# back to the screen its button is on, as if it had been pressed there: the
+# menu is one place, however it was reached.
+
+START_ORIGIN_ROOT = "root"
+
+def _start_origin_key(chat_id, message_id):
+	return f"start_origin_{chat_id}_{message_id}"
+
+def start_origin_for(command):
+	"""The /start screen a command's button is on: its category, or the first one."""
+	for category, commands in START_CATEGORY_COMMANDS.items():
+		if command in commands:
+			return category
+	return START_ORIGIN_ROOT
+
+def set_start_origin(chat_id, message_id, origin):
+	write_cache_item(_start_origin_key(chat_id, message_id), origin)
+
+def start_origin(chat_id, message_id):
+	"""The /start screen a message was opened from, or None when it was not."""
+	origin = read_cache_item(_start_origin_key(chat_id, message_id))
+	if origin == START_ORIGIN_ROOT or origin in START_CATEGORY_COMMANDS:
+		return origin
+	return None
+
+def clear_start_origin(chat_id, message_id):
+	delete_cache_item(_start_origin_key(chat_id, message_id))
+
+def start_back_callback(origin):
+	return "startMenu" if origin == START_ORIGIN_ROOT else f"startCategory|{origin}"
+
+def _closes(markup):
+	"""The button that closes a keyboard's message, or None when it has none."""
+	if not isinstance(markup, InlineKeyboardMarkup):
+		return None
+	for row in markup.keyboard:
+		for button in row:
+			if button.callback_data == "cerrar":
+				return button
+	return None
+
+def add_start_back(markup, origin):
+	"""
+	The keyboard with a Back to the /start screen it was opened from.
+
+	Only on a screen that has no Back of its own: a project's list goes back
+	to the host's, and that one is the first of its command, which is where
+	this goes. Beside the button that closes, in the last row, as every other
+	Back. A keyboard that closes nothing is a question or a result, not a menu.
+	"""
+	close = _closes(markup)
+	if close is None or not origin:
+		return markup
+	back_label = get_text("button_back")
+	if any(button.text == back_label for row in markup.keyboard for button in row):
+		return markup
+	rows = [[button for button in row if button is not close] for row in markup.keyboard]
+	rows = [row for row in rows if row]
+	rows.append([InlineKeyboardButton(back_label, callback_data=start_back_callback(origin)), close])
+	return InlineKeyboardMarkup(keyboard=rows, row_width=markup.row_width)
+
+def with_start_back(chat_id, message_id, markup):
+	"""The keyboard for a message, with the way back to /start when it came from there."""
+	if _closes(markup) is None:
+		return markup
+	return add_start_back(markup, start_origin(chat_id, message_id))
+
+def start_dead_end_markup(chat_id, message_id):
+	"""
+	The keyboard for a screen that has nothing to offer —its host does not
+	answer, nothing is left to pick— on a message opened from /start: the way
+	back, and out. None anywhere else, where it is left as it always was.
+	"""
+	origin = start_origin(chat_id, message_id)
+	if not origin:
+		return None
+	markup = InlineKeyboardMarkup()
+	return _add_navigation(markup, start_back_callback(origin))
+
+def hand_over_start_menu(chat_id, origin, message_id=None, any_keyboard=False):
+	"""
+	Offers the menu being left to the first menu sent while this press is
+	handled: it is painted on `message_id` rather than sent, and goes back to
+	`origin`. Without a message —it is gone already— only the way back passes,
+	and only to a menu unless `any_keyboard`: a screen that just closes, as
+	/list, is a result when it follows a press and a menu when it was asked for.
+	"""
+	_reply_context.start_menu = {"chat": chat_id, "message": message_id, "origin": origin,
+								"any_keyboard": any_keyboard} if origin else None
+
+def pending_start_origin():
+	"""The /start screen a menu sent now would go back to, or None."""
+	slot = getattr(_reply_context, "start_menu", None)
+	return slot["origin"] if slot else None
+
+def withdraw_start_menu():
+	_reply_context.start_menu = None
+
+def _claim_start_menu(chat_id, reply_markup):
+	slot = getattr(_reply_context, "start_menu", None)
+	if not slot or str(slot["chat"]) != str(chat_id) or _closes(reply_markup) is None:
+		return None
+	# With the menu already gone, only another menu takes its way back. What
+	# an action answers —what a prune freed— closes and nothing else, and a
+	# Back on it would paint the menu over the record of what was done.
+	if not slot["message"] and not slot.get("any_keyboard") and sum(len(row) for row in reply_markup.keyboard) < 2:
+		return None
+	_reply_context.start_menu = None
+	return slot
+
+def _give_up_start_menu_message(reply_markup):
+	"""
+	For a menu that takes several messages: the one it would have been painted
+	on is above where its pieces go, so it is removed and the menu sent whole.
+	"""
+	slot = getattr(_reply_context, "start_menu", None)
+	if slot and slot["message"] and _closes(reply_markup) is not None:
+		clear_start_origin(slot["chat"], slot["message"])
+		delete_message(slot["message"], slot["chat"])
+		slot["message"] = None
+
+def leave_command_menu(chat_id, message_id):
+	"""Forgets what a command kept against a message that goes back to /start."""
+	if read_cache_item(f"update_data_{chat_id}_{message_id}") is not None:
+		clear_update_data(chat_id, message_id)
+	clear_container_cache(chat_id, message_id)
+	clear_multi_action(chat_id, message_id)
+	clear_container_list(chat_id, message_id)
+	clear_info_cache(chat_id, message_id)
+	delete_cache_item(picker_page_key(chat_id, message_id))
+	delete_cache_item(host_level_key(chat_id, message_id))
+	clear_start_origin(chat_id, message_id)
+	delete_companions(chat_id, message_id)
+	log_followers.drop(chat_id, message_id)
 
 
 # Commands, filled in by importing the module that defines them. The core does
@@ -3750,6 +3898,11 @@ def command_controller(message):
 		tell_not_admin(userId, message.from_user.username)
 		return
 
+	# Typed, a command goes back to the screen of /start its button is on, as
+	# if it had been pressed there. /start is that menu, and goes nowhere.
+	if comando != "/start":
+		hand_over_start_menu(message.chat.id, start_origin_for(comando.lstrip("/")), any_keyboard=True)
+
 	container_id = None
 	container_name = None
 	# Only the commands that act on a container look one up: the argument is
@@ -3767,6 +3920,9 @@ def command_controller(message):
 				return
 			if container_id:
 				debug(f"Argument {argument!r} resolved to {container_id}")
+				# Named, it is the action that answers: what closes and
+				# nothing else is its result, not a menu.
+				hand_over_start_menu(message.chat.id, start_origin_for(comando.lstrip("/")))
 
 	# /start is the menu itself. Everything else goes through the table, so a
 	# typed command and its button in that menu run the same function.
@@ -3964,6 +4120,11 @@ def button_controller(call):
 		# Unless the handler repaints it, the message the press came from is
 		# replaced by whatever the handler opens, so it goes away first.
 		if not spec.keeps_message and not ctx.multiAction:
+			# Opened from /start: what replaces it still goes back there.
+			origin = start_origin(chatId, messageId)
+			if origin:
+				clear_start_origin(chatId, messageId)
+				hand_over_start_menu(chatId, origin)
 			delete_message(messageId)
 			delete_companions(chatId, messageId)
 
@@ -4040,6 +4201,7 @@ def handle_text(message):
 		delete_message(pending_input.get("deleteMessage"))
 		delete_message(message.message_id, message.chat.id)
 		clear_text_input_state(userId)
+		hand_over_start_menu(message.chat.id, pending_input.get("origin"))
 		if field == "mute_minutes":
 			COMMAND_ACTIONS["/mute"](user_id=userId, chat_id=message.chat.id, argument=raw_value)
 		elif field.startswith("host_url:"):
@@ -5335,6 +5497,14 @@ class LogFollowers:
 		edit_message_text_sync(logs_message(body, False, read_at), chat_id, message_id,
 								reply_markup=logs_markup(containerId, following=False))
 
+	def drop(self, chat_id, message_id):
+		"""Stops following a message that now shows something else, leaving it as it is."""
+		with self._lock:
+			current = self._following.get(chat_id)
+		if current and current["message"] == message_id:
+			current["quiet"] = True
+			current["stop"].set()
+
 	def _forget(self, chat_id, current):
 		with self._lock:
 			if self._following.get(chat_id) is current:
@@ -5368,6 +5538,8 @@ class LogFollowers:
 				text = logs_message(body, True, read_at)
 				if text == painted:
 					continue
+				if current["stop"].is_set():
+					break
 				if not edit_message_text_sync(text, chat_id, message_id,
 												reply_markup=logs_markup(containerId, following=True)):
 					# Closed, or no longer editable: nothing left to follow.
@@ -7091,7 +7263,8 @@ def render_host_picker(chat_id, message_id, action_type):
 	clear_multi_action(chat_id, message_id)
 	sections = _picker_sections(action_type)
 	if not sections:
-		edit_message_text(get_text(PICKER_ACTIONS[action_type]["empty_key"]), chat_id, message_id)
+		edit_message_text(get_text(PICKER_ACTIONS[action_type]["empty_key"]), chat_id, message_id,
+						reply_markup=start_dead_end_markup(chat_id, message_id))
 		return
 	edit_message_text(host_question(action_type), chat_id, message_id,
 					reply_markup=_host_picker_markup(action_type, sections))
@@ -7141,7 +7314,7 @@ def render_picker_for_host(chat_id, message_id, action_type, host_id):
 		containers = owner.list_containers(comando=spec.get("comando", ""))
 	except host_registry.HostUnavailable as e:
 		edit_message_text(get_text("host_unreachable", host_alias(host_id), html.escape(str(e.reason))),
-						chat_id, message_id)
+						chat_id, message_id, reply_markup=start_dead_end_markup(chat_id, message_id))
 		return
 	except Exception as e:
 		# A daemon can build a client and then fail the very next call. Left
@@ -7149,7 +7322,7 @@ def render_picker_for_host(chat_id, message_id, action_type, host_id):
 		# which says nothing about the machine being unreachable.
 		disconnect_host(host_id)
 		edit_message_text(get_text("host_unreachable", host_alias(host_id), html.escape(str(e))),
-						chat_id, message_id)
+						chat_id, message_id, reply_markup=start_dead_end_markup(chat_id, message_id))
 		return
 
 	markup, standalone = build_hierarchical_keyboard(
@@ -7302,7 +7475,20 @@ def back_to_level1_multi_aware(action_type, chatId, messageId, host_id=None):
 		edit_message_text(get_text(message_key), chatId, messageId, reply_markup=markup)
 
 def close_multi_action_menu(chatId, messageId):
-	"""Closes a multi-action menu and drops the state attached to its message."""
+	"""
+	Closes a multi-action menu and drops the state attached to its message.
+
+	One opened from /start goes back to the screen it was opened from: with
+	nothing left to pick, closing took the whole menu away, and the next
+	command meant /start again.
+	"""
+	origin = start_origin(chatId, messageId)
+	if origin == START_ORIGIN_ROOT:
+		render_start_menu(chatId, messageId)
+		return
+	if origin:
+		render_start_category(chatId, messageId, origin)
+		return
 	delete_message(messageId, chat_id=chatId)
 	clear_multi_action(chatId, messageId)
 	clear_container_cache(chatId, messageId)
@@ -7316,7 +7502,8 @@ def refresh_multi_action_menu(chatId, messageId, container_names=None, succeeded
 	the Docker action has finished. Containers already acted upon are marked with
 	a check; for /run and /stop the status filters drop them from the list
 	altogether. A project list that runs out of services steps back to the top
-	level, and a top level with nothing left closes itself.
+	level, and a top level with nothing left closes itself, or goes back to
+	/start when it was opened from there.
 
 	Args:
 		chatId: Chat ID
@@ -8588,6 +8775,8 @@ def send_split_message(text, reply_markup=None):
 	they are on. Returns the last message sent.
 	"""
 	pieces = split_for_telegram(text)
+	if len(pieces) > 1:
+		_give_up_start_menu_message(reply_markup)
 	earlier = []
 	sent = None
 	for index, piece in enumerate(pieces):
@@ -9728,6 +9917,8 @@ def delete_message(message_id, chat_id=None):
 	"""Deletes a message using the queue (async)"""
 	if chat_id is None:
 		chat_id = get_reply_chat_id()
+	# Whoever reads where it was opened from does so before deleting it.
+	clear_start_origin(chat_id, message_id)
 	message_queue.add_message(_delete_message_direct, chat_id, message_id, wait_for_result=False)
 
 def delete_message_later(sent, seconds):
@@ -9756,8 +9947,24 @@ def send_message(chat_id=None, message=None, reply_markup=None, parse_mode="html
 	"""Sends a message using the queue (waits for result to get the message_id)"""
 	if chat_id is None:
 		chat_id = get_reply_chat_id()
+	# A menu opened from /start: painted on the message it was opened from,
+	# and with the way back to it.
+	menu = _claim_start_menu(chat_id, reply_markup)
+	if menu:
+		reply_markup = add_start_back(reply_markup, menu["origin"])
+		if menu["message"]:
+			set_start_origin(chat_id, menu["message"], menu["origin"])
+			edited = edit_message_text_sync(message, chat_id, menu["message"], parse_mode=parse_mode, reply_markup=reply_markup)
+			if edited:
+				return edited
+			# Gone, or past editing: sent as it always was.
+			clear_start_origin(chat_id, menu["message"])
+			delete_message(menu["message"], chat_id)
 	message_thread_id = get_reply_thread_id(chat_id)
-	return message_queue.add_message(_send_message_direct, chat_id, message, reply_markup, parse_mode, disable_web_page_preview, message_thread_id, wait_for_result=True, idempotent=False)
+	sent = message_queue.add_message(_send_message_direct, chat_id, message, reply_markup, parse_mode, disable_web_page_preview, message_thread_id, wait_for_result=True, idempotent=False)
+	if menu and sent:
+		set_start_origin(chat_id, sent.message_id, menu["origin"])
+	return sent
 
 def send_message_to_notification_channel(chat_id=None, message=None, reply_markup=None, parse_mode="html", disable_web_page_preview=True):
 	"""
@@ -9781,6 +9988,7 @@ def send_document(chat_id=None, document=None, reply_markup=None, caption=None, 
 
 def edit_message_text(text, chat_id, message_id, parse_mode="html", reply_markup=None):
 	"""Edits the text of a message using the queue (async, does not block on failure)"""
+	reply_markup = with_start_back(chat_id, message_id, reply_markup)
 	message_queue.add_message(_edit_message_text_direct, chat_id, message_id, text, parse_mode, reply_markup, wait_for_result=False)
 
 def edit_message_text_sync(text, chat_id, message_id, parse_mode="html", reply_markup=None):
@@ -9788,15 +9996,18 @@ def edit_message_text_sync(text, chat_id, message_id, parse_mode="html", reply_m
 	Edits the text of a message using the queue, and waits for it: the edited
 	message, or None when it could not be edited —gone, or nothing changed.
 	"""
+	reply_markup = with_start_back(chat_id, message_id, reply_markup)
 	return message_queue.add_message(_edit_message_text_direct, chat_id, message_id, text, parse_mode,
 									reply_markup, wait_for_result=True)
 
 def edit_message_reply_markup(chat_id, message_id, reply_markup):
 	"""Edits the markup of a message using the queue (async)"""
+	reply_markup = with_start_back(chat_id, message_id, reply_markup)
 	message_queue.add_message(_edit_message_reply_markup_direct, chat_id, message_id, reply_markup, wait_for_result=False)
 
 def edit_message_reply_markup_sync(chat_id, message_id, reply_markup):
 	"""Edits the markup of a message using the queue (sync, waits for confirmation)"""
+	reply_markup = with_start_back(chat_id, message_id, reply_markup)
 	return message_queue.add_message(_edit_message_reply_markup_direct, chat_id, message_id, reply_markup, wait_for_result=True)
 
 def delete_updater():

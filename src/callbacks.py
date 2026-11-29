@@ -941,6 +941,7 @@ def cb_cancelTextInput(ctx):
 	pending = core.load_text_input_state(ctx.userId)
 	core.clear_text_input_state(ctx.userId)
 	if pending and pending.get("back_to"):
+		core.hand_over_start_menu(ctx.chatId, pending.get("origin"))
 		core.send_settings_menu(screen=pending["back_to"])
 
 @callback(
@@ -961,15 +962,25 @@ def cb_startCategory(ctx):
 @callback(
 	name='startCommand',
 	params=('value',),
+	keeps_message=True,
 )
 def cb_startCommand(ctx):
 	ctx.action = core.COMMAND_ACTIONS.get(f"/{ctx.value}")
 	if ctx.action is None:
 		core.warning(f"Unknown start menu command: {ctx.value}")
-	else:
-		# The same command as typing it, so it counts as the same thing.
-		core.count_usage(f"cmd_{ctx.value}")
+		return
+	# The same command as typing it, so it counts as the same thing.
+	core.count_usage(f"cmd_{ctx.value}")
+	# Whatever menu the command opens is painted on this message, with the way
+	# back to the screen its button was on. A command that only says something
+	# —a version, nothing to start— says it below, and the menu stays.
+	# Nothing of a command opened on this message before is left under the next.
+	core.leave_command_menu(ctx.chatId, ctx.messageId)
+	core.hand_over_start_menu(ctx.chatId, core.start_origin_for(ctx.value), ctx.messageId)
+	try:
 		ctx.action(user_id=ctx.userId, chat_id=ctx.chatId)
+	finally:
+		core.withdraw_start_menu()
 
 # Project navigation is one shape repeated per action: a button that steps into
 # a Compose project, and one that comes back out. Written by hand that was 22
@@ -1170,9 +1181,4 @@ def cb_settingsHostRemoveConfirm(ctx):
 @callback(name="cerrar")
 def cb_cerrar(ctx):
 	"""Closes a menu, dropping everything cached against its message."""
-	if core.read_cache_item(f"update_data_{ctx.chatId}_{ctx.messageId}") is not None:
-		core.clear_update_data(ctx.chatId, ctx.messageId)
-	core.clear_container_cache(ctx.chatId, ctx.messageId)
-	core.clear_multi_action(ctx.chatId, ctx.messageId)
-	core.clear_container_list(ctx.chatId, ctx.messageId)
-	core.clear_info_cache(ctx.chatId, ctx.messageId)
+	core.leave_command_menu(ctx.chatId, ctx.messageId)

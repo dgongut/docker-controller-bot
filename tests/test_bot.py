@@ -4534,7 +4534,7 @@ def test_anything_that_repaints_in_place_keeps_its_message():
 	# text prompt, or whatever a command opens.
 	replaces_message = {"settingsAskInterval", "settingsAskChannel", "cancelTextInput",
 						"settingsHostAdd", "settingsHostRename", "settingsHostUrl",
-						"cerrar", "startCommand"}
+						"cerrar"}
 	emitted = set()
 	for markup in _all_keyboards():
 		for data in harness.keyboard_callbacks(markup):
@@ -4583,7 +4583,7 @@ def test_the_callbacks_added_after_4_2_0():
 		"settingsAskInterval": (False, ()), "settingsAskChannel": (False, ()),
 		"cancelTextInput": (False, ()),
 		"startMenu": (True, ()), "startCategory": (True, ("value",)),
-		"startCommand": (False, ("value",)),
+		"startCommand": (True, ("value",)),
 	}
 	for name, (keeps, params) in expected.items():
 		spec = callback_registry.get(name)
@@ -8132,3 +8132,306 @@ def test_unraid_is_told_about_an_update_once_it_went_through():
 	finally:
 		for name, value in saved.items():
 			setattr(dcb, name, value)
+
+
+# ---------------------------------------------------------------------------
+# A command opened from /start: on the same message, and with the way back
+# ---------------------------------------------------------------------------
+
+def _queue_recorder():
+	"""Stands in for the message queue, noting what would reach Telegram."""
+	calls = []
+
+	def add_message(func, *args, **kwargs):
+		calls.append((func.__name__, args))
+		if func.__name__ == "_send_message_direct":
+			return MagicMock(message_id=500 + len(calls))
+		if func.__name__ == "_edit_message_text_direct":
+			return MagicMock(message_id=args[1])
+		return None
+	return calls, add_message
+
+
+def _press_as_admin(data, message_id):
+	admin = int(str(dcb.TELEGRAM_ADMIN).split(",")[0])
+	press = MagicMock()
+	press.data, press.id = data, "q"
+	press.from_user.id, press.from_user.username = admin, "test"
+	press.message.id, press.message.chat.id, press.message.chat.type = message_id, admin, "private"
+	press.message.chat.is_forum = False
+	# A mock is not telebot's CallbackQuery, so the reply context reads the
+	# chat from the press itself.
+	press.chat.id, press.chat.is_forum = admin, False
+	press.message.date, press.message.edit_date = int(time.time()), None
+	dcb.button_controller(press)
+	return admin
+
+
+def _nav(markup):
+	return [button.callback_data for button in markup.keyboard[-1]]
+
+
+def test_a_command_from_start_is_painted_on_the_menu_and_goes_back_to_it():
+	"""
+	Pressing a command in /start deleted the menu and sent the command's own,
+	which only closed: getting to the next command meant /start again.
+	"""
+	_with_hosts(HOST_FIXTURE, unreachable=())
+	calls, add_message = _queue_recorder()
+	original = dcb.message_queue.add_message
+	dcb.message_queue.add_message = add_message
+	try:
+		admin = _press_as_admin("startCommand|prune", 700)
+		kinds = [name for name, _ in calls]
+		assert "_delete_message_direct" not in kinds, kinds
+		assert "_send_message_direct" not in kinds, kinds
+		edits = [args for name, args in calls if name == "_edit_message_text_direct"]
+		assert len(edits) == 1 and edits[0][:2] == (admin, 700), edits
+		assert _nav(edits[0][4]) == ["startCategory|system", "cerrar"], _nav(edits[0][4])
+		assert dcb.start_origin(admin, 700) == "system"
+
+		# The next screen of the command is an edit of its own, and has no
+		# Back of its own either: it still goes to where the command was.
+		calls.clear()
+		_press_as_admin(f"pruneHost|{HOST_FIXTURE[0]['id']}", 700)
+		edits = [args for name, args in calls if name == "_edit_message_text_direct"]
+		assert edits and _nav(edits[-1][4]) == ["startCategory|system", "cerrar"], calls
+
+		# And going back forgets where it came from.
+		calls.clear()
+		_press_as_admin("startCategory|system", 700)
+		assert dcb.start_origin(admin, 700) is None
+		edits = [args for name, args in calls if name == "_edit_message_text_direct"]
+		assert _nav(edits[-1][4]) == ["startMenu", "cerrar"], _nav(edits[-1][4])
+	finally:
+		dcb.message_queue.add_message = original
+		dcb.clear_start_origin(int(str(dcb.TELEGRAM_ADMIN).split(",")[0]), 700)
+		_restore_hosts()
+
+
+def test_settings_from_start_go_back_to_the_first_screen():
+	calls, add_message = _queue_recorder()
+	original = dcb.message_queue.add_message
+	dcb.message_queue.add_message = add_message
+	try:
+		admin = _press_as_admin("startCommand|settings", 701)
+		edits = [args for name, args in calls if name == "_edit_message_text_direct"]
+		assert len(edits) == 1 and _nav(edits[0][4]) == ["startMenu", "cerrar"], calls
+		# A screen with a Back of its own keeps it, and only it.
+		calls.clear()
+		_press_as_admin("settingsUpdates", 701)
+		edits = [args for name, args in calls if name == "_edit_message_text_direct"]
+		assert _nav(edits[-1][4]) == ["settings", "cerrar"], _nav(edits[-1][4])
+	finally:
+		dcb.message_queue.add_message = original
+		dcb.clear_start_origin(int(str(dcb.TELEGRAM_ADMIN).split(",")[0]), 701)
+
+
+def test_a_command_that_only_says_something_leaves_the_menu_where_it_was():
+	"""/version from the menu: said below, and the menu neither deleted nor painted over."""
+	calls, add_message = _queue_recorder()
+	original = (dcb.message_queue.add_message, dcb.delete_message_later)
+	dcb.message_queue.add_message = add_message
+	dcb.delete_message_later = lambda sent, seconds: None
+	try:
+		admin = _press_as_admin("startCommand|version", 702)
+		kinds = [name for name, _ in calls]
+		assert kinds == ["_send_message_direct"], kinds
+		assert dcb.start_origin(admin, 702) is None
+	finally:
+		dcb.message_queue.add_message, dcb.delete_message_later = original
+
+
+def _typed(text):
+	"""What reaches Telegram when the administrator types `text`."""
+	calls, add_message = _queue_recorder()
+	original = dcb.message_queue.add_message, dcb.delete_message_later
+	dcb.message_queue.add_message = add_message
+	dcb.delete_message_later = lambda *a, **k: None
+	try:
+		_type_command(text, None, None, None)
+	finally:
+		dcb.message_queue.add_message, dcb.delete_message_later = original
+	return [args for name, args in calls if name == "_send_message_direct"]
+
+
+def test_a_typed_command_goes_back_to_its_screen_of_start():
+	"""
+	Only what /start opened went back to it: /prune typed just closed, and so
+	did /list, with the menu one command away and no button to reach it.
+	"""
+	_with_hosts(HOST_FIXTURE, unreachable=())
+	admin = int(str(dcb.TELEGRAM_ADMIN).split(",")[0])
+	try:
+		sends = _typed("/prune")
+		assert len(sends) == 1 and _nav(sends[0][2]) == ["startCategory|system", "cerrar"], sends
+		# What is painted on it afterwards keeps the way back too.
+		assert any(dcb.start_origin(admin, 500 + n) == "system" for n in range(1, 6))
+		sends = _typed("/list")
+		assert _nav(sends[-1][2]) == ["startCategory|containers", "cerrar"], sends
+		# Settings is on the first screen, and already went back to it.
+		sends = _typed("/settings")
+		assert _nav(sends[0][2])[0] == "startMenu", sends
+	finally:
+		_restore_hosts()
+
+
+def test_start_typed_has_no_way_back_to_itself():
+	sends = _typed("/start")
+	assert len(sends) == 1
+	assert all(b.callback_data != "startMenu" for row in sends[0][2].keyboard for b in row)
+
+
+def test_a_bare_menu_sent_by_the_bot_itself_has_no_way_back():
+	"""Outside a command —nobody typed or pressed— a menu is as it was."""
+	_with_hosts(HOST_FIXTURE, unreachable=())
+	calls, add_message = _queue_recorder()
+	original = dcb.message_queue.add_message
+	dcb.message_queue.add_message = add_message
+	try:
+		dcb.send_prune_menu()
+		sends = [args for name, args in calls if name == "_send_message_direct"]
+		assert len(sends) == 1 and _nav(sends[0][2]) == ["cerrar"], calls
+	finally:
+		dcb.message_queue.add_message = original
+		_restore_hosts()
+
+
+def test_what_replaces_a_menu_from_start_keeps_the_way_back():
+	"""
+	A press that deletes its message and sends another —a task of /schedule, a
+	confirmation— lost the way back with the message it was noted against.
+	"""
+	calls, add_message = _queue_recorder()
+	original = dcb.message_queue.add_message
+	dcb.message_queue.add_message = add_message
+	admin = int(str(dcb.TELEGRAM_ADMIN).split(",")[0])
+	try:
+		dcb.set_start_origin(admin, 703, "automation")
+		_press_as_admin("schedPick|edit", 703)
+		assert dcb.start_origin(admin, 703) is None
+		sends = [args for name, args in calls if name == "_send_message_direct"]
+		with_buttons = [args for args in sends if args[2] is not None]
+		if with_buttons:
+			assert _nav(with_buttons[-1][2]) == ["startCategory|automation", "cerrar"], _nav(with_buttons[-1][2])
+		# Nothing is left pending for whoever is handled next on this thread.
+		assert dcb.pending_start_origin() is None
+	finally:
+		dcb.message_queue.add_message = original
+
+
+def test_the_way_back_is_added_once_and_beside_close():
+	markup = dcb.create_simple_keyboard("button_close")
+	once = dcb.add_start_back(markup, "containers")
+	assert harness.keyboard_callbacks(once) == ["startCategory|containers", "cerrar"]
+	assert harness.keyboard_callbacks(dcb.add_start_back(once, "containers")) == ["startCategory|containers", "cerrar"]
+	# The builder's own keyboard is left alone: it is not always built anew.
+	assert harness.keyboard_callbacks(markup) == ["cerrar"]
+	# Close sharing its row moves down with Back; nothing else changes place.
+	shared = dcb.build_generic_keyboard([["h:abc12", "nginx"]], set(), None, "Update")
+	moved = dcb.add_start_back(shared, dcb.START_ORIGIN_ROOT)
+	assert _nav(moved) == ["startMenu", "cerrar"]
+	assert [c for c in harness.keyboard_callbacks(moved) if c not in ("startMenu", "cerrar")] == \
+		[c for c in harness.keyboard_callbacks(shared) if c != "cerrar"]
+	# A keyboard that closes nothing is not a menu.
+	question = dcb.InlineKeyboardMarkup()
+	question.add(dcb.InlineKeyboardButton("x", callback_data="cancelTextInput"))
+	assert dcb.add_start_back(question, "containers") is question
+
+
+def test_a_multi_selection_menu_from_start_with_nothing_left_goes_back():
+	"""
+	The last container of a /run opened from /start, with multi-selection on:
+	the menu closed itself, which from there is the whole of /start gone.
+	"""
+	calls, add_message = _queue_recorder()
+	original = dcb.message_queue.add_message
+	dcb.message_queue.add_message = add_message
+	try:
+		dcb.set_start_origin(1, 710, "containers")
+		dcb.save_multi_action(1, 710, "Run")
+		dcb.close_multi_action_menu(1, 710)
+		kinds = [name for name, _ in calls]
+		assert kinds == ["_edit_message_text_direct"], kinds
+		assert _nav(calls[0][1][4]) == ["startMenu", "cerrar"], _nav(calls[0][1][4])
+		assert dcb.load_multi_action(1, 710) is None and dcb.start_origin(1, 710) is None
+
+		# Typed by hand there is nothing to go back to, and it closes as before.
+		calls.clear()
+		dcb.save_multi_action(1, 711, "Run")
+		dcb.close_multi_action_menu(1, 711)
+		assert [name for name, _ in calls] == ["_delete_message_direct"], calls
+		assert dcb.load_multi_action(1, 711) is None
+	finally:
+		dcb.message_queue.add_message = original
+
+
+def test_what_an_action_answers_gets_no_way_back():
+	"""
+	With the menu gone, only a menu inherits its way back. What a prune freed
+	closes and nothing else: a Back there painted /start over the record.
+	"""
+	calls, add_message = _queue_recorder()
+	original = dcb.message_queue.add_message
+	dcb.message_queue.add_message = add_message
+	try:
+		dcb.set_reply_context(1)
+		dcb.hand_over_start_menu(1, "system")
+		dcb.send_message(message="liberado", reply_markup=dcb.create_simple_keyboard("button_close"))
+		assert _nav(calls[-1][1][2]) == ["cerrar"], _nav(calls[-1][1][2])
+		# Still there for the menu that may follow it.
+		assert dcb.pending_start_origin() == "system"
+		sent = dcb.send_message(message="tipos", reply_markup=dcb.prune_types_keyboard("h_local"))
+		assert _nav(calls[-1][1][2]) == ["startCategory|system", "cerrar"], _nav(calls[-1][1][2])
+		assert dcb.start_origin(1, sent.message_id) == "system"
+		# And deleting a message forgets where it was opened from.
+		dcb.delete_message(sent.message_id, 1)
+		assert dcb.start_origin(1, sent.message_id) is None
+	finally:
+		dcb.clear_reply_context()
+		dcb.message_queue.add_message = original
+
+
+def test_a_picker_from_start_with_nothing_to_offer_still_goes_back():
+	"""A host that stops answering left the menu as a line of text, with no button at all."""
+	_with_hosts(HOST_FIXTURE, unreachable=("nas",))
+	try:
+		dcb.set_start_origin(1, 720, "containers")
+		_, markup = harness.capture_edit(dcb, dcb.render_picker_for_host, 1, 720, "Stop", "h_nas")
+		assert _nav(markup) == ["startCategory|containers", "cerrar"], markup
+		# Typed by hand, as it was.
+		_, markup = harness.capture_edit(dcb, dcb.render_picker_for_host, 1, 721, "Stop", "h_nas")
+		assert markup is None
+	finally:
+		dcb.clear_start_origin(1, 720)
+		_restore_hosts()
+
+
+def test_a_schedule_question_remembers_where_it_was_opened_from():
+	"""
+	Adding or editing a task is several messages; the menu sent when it ends
+	had lost the way back the one it started from had.
+	"""
+	import schedules
+	calls, add_message = _queue_recorder()
+	original = dcb.message_queue.add_message
+	dcb.message_queue.add_message = add_message
+	try:
+		dcb.set_reply_context(1)
+		# One left open by something else must not lend its origin to this one.
+		schedules.save_state(77, {"task_id": None, "task": {}, "asking": "name", "origin": "about"})
+		dcb.hand_over_start_menu(1, "automation")
+		schedules.start(77, {"task_id": None, "task": {}, "asking": None})
+		state = schedules.load_state(77)
+		assert state and state["origin"] == "automation", state
+		assert dcb.pending_start_origin() is None
+		calls.clear()
+		schedules.close(77, state)
+		schedules.send_menu()
+		sends = [args for name, args in calls if name == "_send_message_direct"]
+		assert _nav(sends[-1][2]) == ["startCategory|automation", "cerrar"], _nav(sends[-1][2])
+	finally:
+		schedules.forget_state(77)
+		dcb.clear_reply_context()
+		dcb.message_queue.add_message = original
+
