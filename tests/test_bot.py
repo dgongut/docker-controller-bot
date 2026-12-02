@@ -1172,21 +1172,28 @@ def test_a_self_destructing_message_does_not_park_a_worker():
 	sent.chat.id = -100777
 
 	deleted = []
-	original = (commands.send_message, dcb.delete_message)
+	# The real timer, kept to be cancelled: left running, it deleted message
+	# 4242 fifteen seconds later, in whichever test had delete_message stubbed.
+	timers = []
+	original = (commands.send_message, dcb.delete_message, commands.delete_message_later)
 	commands.send_message = lambda *a, **k: sent
 	dcb.delete_message = lambda message_id, chat_id=None: deleted.append((message_id, chat_id))
+	commands.delete_message_later = lambda message, seconds: timers.append(original[2](message, seconds))
 	try:
 		started = time.monotonic()
 		commands.cmd_version()
 		assert time.monotonic() - started < 1, "el comando no puede esperar a que caduque"
 		assert deleted == [], "y tampoco borrar de inmediato"
+		assert len(timers) == 1 and timers[0].interval == 15, timers
 
 		# The timer itself, run now rather than in fifteen seconds.
 		timer = dcb.delete_message_later(sent, 0)
 		timer.join(5)
 		assert deleted == [(4242, -100777)], deleted
 	finally:
-		commands.send_message, dcb.delete_message = original
+		for timer in timers:
+			timer.cancel()
+		commands.send_message, dcb.delete_message, commands.delete_message_later = original
 
 
 def test_a_deferred_delete_remembers_which_chat_it_was_for():
@@ -2097,8 +2104,10 @@ def test_every_command_runs_in_its_three_shapes():
 	"""
 	local = dcb.host_registry.local_host_id()
 	undo, restore = _quiet_bot(), _snapshot_settings()
-	original_later = dcb.delete_message_later
-	dcb.delete_message_later = lambda *a, **k: None
+	# In commands too, which imported its own name for it: /version and /donate
+	# left real timers behind that deleted a message in a later test.
+	original_later = (dcb.delete_message_later, commands.delete_message_later)
+	dcb.delete_message_later = commands.delete_message_later = lambda *a, **k: None
 	try:
 		shapes = {
 			"sin argumentos": {},
@@ -2107,7 +2116,7 @@ def test_every_command_runs_in_its_three_shapes():
 		}
 		broken = {label: _press_every_command(**args) for label, args in shapes.items()}
 	finally:
-		dcb.delete_message_later = original_later
+		dcb.delete_message_later, commands.delete_message_later = original_later
 		undo(); restore()
 	problems = [f"  {label}: {name}: {type(e).__name__}: {e}"
 				for label, items in broken.items() for name, e in items]
@@ -2238,15 +2247,16 @@ def test_every_command_survives_the_host_being_down():
 
 	local = dcb.host_registry.local_host_id()
 	undo, restore = _quiet_bot(), _snapshot_settings()
-	original_later, original_sdk = dcb.delete_message_later, docker.DockerClient
-	dcb.delete_message_later = lambda *a, **k: None
+	original_later = (dcb.delete_message_later, commands.delete_message_later)
+	original_sdk = docker.DockerClient
+	dcb.delete_message_later = commands.delete_message_later = lambda *a, **k: None
 	docker.DockerClient = dead
 	dcb.host_registry.reset(); dcb.forget_managers()
 	try:
 		broken = _press_every_command(container_id=f"{local}:abc12", container_name="nginx")
 	finally:
 		docker.DockerClient = original_sdk
-		dcb.delete_message_later = original_later
+		dcb.delete_message_later, commands.delete_message_later = original_later
 		undo(); restore()
 	assert not broken, "comandos que revientan con el host caído:\n" + "\n".join(
 		f"  {name}: {type(e).__name__}: {e}" for name, e in broken)
@@ -8230,16 +8240,19 @@ def test_settings_from_start_go_back_to_the_first_screen():
 def test_a_command_that_only_says_something_leaves_the_menu_where_it_was():
 	"""/version from the menu: said below, and the menu neither deleted nor painted over."""
 	calls, add_message = _queue_recorder()
-	original = (dcb.message_queue.add_message, dcb.delete_message_later)
+	original = (dcb.message_queue.add_message, dcb.delete_message_later, commands.delete_message_later)
 	dcb.message_queue.add_message = add_message
-	dcb.delete_message_later = lambda sent, seconds: None
+	# In commands too, which imported its own name for it: left there, the real
+	# timer deleted message 501 fifteen seconds later, in whichever test was
+	# running with delete_message stubbed.
+	dcb.delete_message_later = commands.delete_message_later = lambda sent, seconds: None
 	try:
 		admin = _press_as_admin("startCommand|version", 702)
 		kinds = [name for name, _ in calls]
 		assert kinds == ["_send_message_direct"], kinds
 		assert dcb.start_origin(admin, 702) is None
 	finally:
-		dcb.message_queue.add_message, dcb.delete_message_later = original
+		dcb.message_queue.add_message, dcb.delete_message_later, commands.delete_message_later = original
 
 
 def _typed(text):
