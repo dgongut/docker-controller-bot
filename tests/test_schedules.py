@@ -834,6 +834,22 @@ def test_a_question_that_could_not_be_sent_is_not_left_open():
 	_clear()
 
 
+def test_a_task_goes_back_to_its_list_and_the_list_to_the_menu():
+	"""Typed as /schedule too, where neither had a way back at all: only out."""
+	_clear()
+	task = _task()
+	with Fleet(), Chat() as chat:
+		schedules.send_task(task)
+		assert chat.data()[-2:] == ["schedPick|edit", "cerrar"], chat.data()
+		chat.press("schedPick|edit")
+		assert f"schedOpen|{task['id']}" in chat.data()
+		assert chat.data()[-2:] == ["schedMenu", "cerrar"], chat.data()
+		chat.press("schedMenu")
+		assert "schedAdd" in chat.data() and chat.data()[-1] == "cerrar", chat.data()
+		assert "schedMenu" not in chat.data(), "el menú es la primera pantalla: solo se cierra"
+	_clear()
+
+
 def test_starting_a_question_closes_the_one_before():
 	_clear()
 	task = _task()

@@ -322,9 +322,14 @@ def test_fixed_times_and_the_interval_are_one_choice():
 		assert "04:00, 16:30" in row and "cada" not in row, row
 		text, markup = dcb.build_settings_update_when()
 		callbacks = harness.keyboard_callbacks(markup)
-		assert "settingsUpdateTimeRemove|0 4 * * *" in callbacks
 		assert "settingsUpdateTimePick" in callbacks
-		assert "Próxima comprobación" in text
+		assert not [data for data in callbacks if data.startswith("settingsUpdateTimeRemove")], callbacks
+		assert "04:00 · 16:30" in text and "Próxima comprobación" in text
+		# A time that is not on the hour has no button of the 24 to take it
+		# away with, so it gets one of its own, where the hours are.
+		callbacks = harness.keyboard_callbacks(dcb.build_settings_update_time_pick()[1])
+		assert "settingsUpdateTimeRemove|30 16 * * *" in callbacks
+		assert "settingsUpdateTimeRemove|0 4 * * *" not in callbacks, "las 04:00 se quitan con su botón"
 		assert all(len(data.encode()) <= 64 for data in callbacks)
 
 		# The same time twice is said, not stored twice.
@@ -373,18 +378,18 @@ def test_an_hour_is_picked_with_one_tap_and_taken_away_with_another():
 		assert [f"settingsUpdateTimeToggle|{hour}" for hour in range(24)] == callbacks[:24]
 		assert "settingsUpdateTimeType" in callbacks, "las horas con minutos y los cron se escriben"
 
-		dcb.toggle_update_hour(1, 1, "4")
-		dcb.toggle_update_hour(1, 1, "16")
+		dcb.toggle_update_hour("c", 1, 1, "4")
+		dcb.toggle_update_hour("c", 1, 1, "16")
 		assert dcb.update_check_times() == ["0 4 * * *", "0 16 * * *"]
 		labels = [button.text for row in dcb.build_settings_update_time_pick()[1].keyboard for button in row]
 		assert "✅ 04:00" in labels and "05:00" in labels, labels
 
 		for bad in ("24", "-1", "hola", None):
-			dcb.toggle_update_hour(1, 1, bad)
+			dcb.toggle_update_hour("c", 1, 1, bad)
 		assert dcb.update_check_times() == ["0 4 * * *", "0 16 * * *"], "una hora que no existe no se guarda"
 
-		dcb.toggle_update_hour(1, 1, "4")
-		dcb.toggle_update_hour(1, 1, "16")
+		dcb.toggle_update_hour("c", 1, 1, "4")
+		dcb.toggle_update_hour("c", 1, 1, "16")
 		assert store.get("bot.check_update_mode") == "interval", "sin horas se vuelve al intervalo"
 	finally:
 		dcb.render_settings = original
@@ -403,6 +408,326 @@ def test_hand_edited_update_times_fall_back_to_the_interval():
 			dcb.build_starting_message()
 	finally:
 		_use_interval()
+
+
+def test_update_times_are_kept_in_the_order_of_the_clock():
+	"""Times of day first, by the clock, and the crons after them as they were added."""
+	undo = _quiet_bot()
+	try:
+		_use_interval()
+		for typed in ("0 4 * * 1-5", "16:30", "@daily", "4"):
+			assert dcb.apply_settings_text_value("check_update_time", typed) is not None, typed
+		assert dcb.update_check_times() == ["0 4 * * *", "30 16 * * *", "0 4 * * 1-5", "@daily"]
+	finally:
+		undo(); _use_interval()
+
+
+def test_a_cron_that_is_a_time_of_day_is_the_same_time_as_its_button():
+	"""`00 04 * * *` typed by hand was a second 04:00 that the 04:00 button did not mark."""
+	undo = _quiet_bot()
+	try:
+		_use_interval()
+		assert dcb.parse_update_time("00  04 * * *") == "0 4 * * *"
+		assert dcb.apply_settings_text_value("check_update_time", "00 04 * * *") is not None
+		assert dcb.update_check_times() == ["0 4 * * *"]
+		assert dcb.apply_settings_text_value("check_update_time", "04:00") is None, "ya estaba"
+		labels = [button.text for row in dcb.build_settings_update_time_pick()[1].keyboard for button in row]
+		assert "✅ 04:00" in labels, labels
+
+		# A file edited by hand is read the same way, with no time twice.
+		_use_times(["00 04 * * *", "0 4 * * *", "30 2 * * *"])
+		assert dcb.update_check_times() == ["30 2 * * *", "0 4 * * *"]
+	finally:
+		undo(); _use_interval()
+
+
+def test_there_is_room_for_only_so_many_update_times():
+	"""Each is a button, and a line of twenty hours is no line: past the limit an alert says so."""
+	alerts = []
+	undo = _quiet_bot()
+	original = (dcb.answer_callback_quietly, dcb.render_settings)
+	dcb.answer_callback_quietly = lambda call_id, text=None, show_alert=False: alerts.append((text, show_alert))
+	dcb.render_settings = lambda *a, **k: None
+	try:
+		_use_interval()
+		for hour in range(dcb.MAX_UPDATE_TIMES):
+			dcb.toggle_update_hour("c", 1, 1, str(hour))
+		assert len(dcb.update_check_times()) == dcb.MAX_UPDATE_TIMES
+		assert all(text is None for text, _ in alerts), alerts
+
+		dcb.toggle_update_hour("c", 1, 1, "23")
+		assert len(dcb.update_check_times()) == dcb.MAX_UPDATE_TIMES
+		assert alerts[-1][1] and str(dcb.MAX_UPDATE_TIMES) in alerts[-1][0], alerts[-1]
+		assert dcb.apply_settings_text_value("check_update_time", "23:30") is None
+		assert len(dcb.update_check_times()) == dcb.MAX_UPDATE_TIMES
+
+		# Taking one away still works, and makes room.
+		dcb.toggle_update_hour("c", 1, 1, "0")
+		dcb.toggle_update_hour("c", 1, 1, "23")
+		assert dcb.update_check_times()[-1] == "0 23 * * *"
+
+		# More than fit, in a file edited by hand, are not all used.
+		_use_times([f"{minute} 5 * * *" for minute in range(40)])
+		assert len(dcb.update_check_times()) == dcb.MAX_UPDATE_TIMES
+		assert len(dcb.build_settings_update_time_pick()[1].keyboard) < 25
+	finally:
+		dcb.answer_callback_quietly, dcb.render_settings = original
+		undo(); _use_interval()
+
+
+def test_many_update_times_are_summed_up_where_they_share_a_line():
+	"""The row of /settings and the starting message name the first few and count the rest."""
+	try:
+		_use_times(["0 4 * * *", "0 16 * * *"])
+		assert dcb.describe_update_times(dcb.update_check_times()) == "04:00, 16:00"
+		_use_times([f"0 {hour} * * *" for hour in range(8)])
+		assert dcb.describe_update_times(dcb.update_check_times()) == "00:00, 01:00, 02:00 +5"
+		row = [button.text for line in dcb.build_settings()[1].keyboard for button in line if "+5" in button.text]
+		assert len(row) == 1 and "07:00" not in row[0], row
+		assert "+5" in dcb.build_starting_message()
+		# Its own screen names every one of them.
+		assert "00:00 · 01:00 · 02:00 · 03:00 · 04:00 · 05:00 · 06:00 · 07:00" in dcb.build_settings_update_when()[0]
+	finally:
+		_use_interval()
+
+
+def test_an_old_button_does_not_cost_the_times_kept_under_the_interval():
+	"""
+	The buttons of an old message, pressed once the interval was chosen, worked
+	on the times in force, which were none: removing one or adding an hour left
+	only that, and the rest of the times kept were gone.
+	"""
+	undo = _quiet_bot()
+	original = (dcb.answer_callback_quietly, dcb.render_settings)
+	dcb.answer_callback_quietly = lambda *a, **k: None
+	dcb.render_settings = lambda *a, **k: None
+	try:
+		_use_times(["0 4 * * *", "0 16 * * *", "0 20 * * *"])
+		store.set("bot.check_update_mode", "interval")
+
+		dcb.remove_update_time(1, 1, "0 16 * * *")
+		assert store.get("bot.check_update_times") == ["0 4 * * *", "0 20 * * *"]
+		assert store.get("bot.check_update_mode") == "interval", "quitar una no elige las horas fijas"
+
+		dcb.toggle_update_hour("c", 1, 1, "6")
+		assert dcb.update_check_times() == ["0 4 * * *", "0 6 * * *", "0 20 * * *"], "añadir sí, y con las guardadas"
+
+		store.set("bot.check_update_mode", "interval")
+		assert dcb.apply_settings_text_value("check_update_time", "22:15") is not None
+		assert dcb.update_check_times() == ["0 4 * * *", "0 6 * * *", "0 20 * * *", "15 22 * * *"]
+	finally:
+		dcb.answer_callback_quietly, dcb.render_settings = original
+		undo(); _use_interval()
+
+
+def test_a_time_that_came_round_during_the_pass_is_not_skipped():
+	"""
+	Counted from when the wait began, a time that came round while the pass
+	before it was still running was skipped until its next day. From when that
+	pass began, it is due as soon as the pass ends.
+	"""
+	original = dcb.UPDATE_CHECK_POLL_SECONDS
+	dcb.UPDATE_CHECK_POLL_SECONDS = 0.02
+	try:
+		store.set("bot.check_updates", True)
+		_use_times(["* * * * *"])
+		started = time.time()
+		dcb.wait_for_next_update_check(dcb.datetime.now() - dcb.timedelta(minutes=2))
+		assert time.time() - started < 1, "la hora ya había llegado durante la pasada"
+	finally:
+		dcb.UPDATE_CHECK_POLL_SECONDS = original
+		_use_interval()
+
+
+def test_the_wait_is_told_when_the_pass_began():
+	class Waited(Exception):
+		pass
+
+	told = []
+	original = (dcb.DockerUpdateMonitor._check_fleet, dcb.wait_for_next_update_check)
+	was_checking, was_done = store.get("bot.check_updates"), store.state_get("update_check_done")
+
+	def wait(since=None):
+		told.append(since)
+		raise Waited()
+
+	def slow_pass(self, cold_cache):
+		time.sleep(0.2)
+
+	dcb.DockerUpdateMonitor._check_fleet = slow_pass
+	dcb.wait_for_next_update_check = wait
+	try:
+		store.set("bot.check_updates", True)
+		_use_interval()
+		before = dcb.datetime.now()
+		try:
+			dcb.DockerUpdateMonitor().detectar_actualizaciones()
+		except Waited:
+			pass
+		after = dcb.datetime.now()
+		assert len(told) == 1 and before <= told[0] <= after - dcb.timedelta(seconds=0.15), told
+	finally:
+		dcb.DockerUpdateMonitor._check_fleet, dcb.wait_for_next_update_check = original
+		store.set("bot.check_updates", was_checking)
+		store.state_set("update_check_done", was_done)
+		_use_interval()
+
+
+def test_at_fixed_times_switching_the_checks_back_on_waits_for_the_time():
+	"""
+	Checks switched off and on again at noon, with 04:00 chosen, checked and
+	updated there and then. At fixed times they wait for their time, as on
+	start; every so many hours they still check at once.
+	"""
+
+	class Stop(Exception):
+		pass
+
+	def run(times):
+		"""What the loop does once the checks are switched back on: "wait" or "pass"."""
+		did = []
+		sleeps = []
+
+		def sleep(seconds):
+			# The loop is asleep with the checks off: this is /settings
+			# switching them back on.
+			sleeps.append(seconds)
+			store.set("bot.check_updates", True)
+
+		def wait(since=None):
+			did.append("wait")
+			raise Stop()
+
+		def a_pass(self, cold_cache):
+			did.append("pass")
+			raise Stop()
+
+		original = (dcb.DockerUpdateMonitor._check_fleet, dcb.wait_for_next_update_check, dcb.time.sleep, dcb.error)
+		dcb.DockerUpdateMonitor._check_fleet = a_pass
+		dcb.wait_for_next_update_check = wait
+		dcb.time.sleep = sleep
+		try:
+			store.set("bot.check_updates", False)
+			_use_times(times) if times else _use_interval()
+			try:
+				dcb.DockerUpdateMonitor().detectar_actualizaciones()
+			except Stop:
+				pass
+		finally:
+			dcb.DockerUpdateMonitor._check_fleet, dcb.wait_for_next_update_check, dcb.time.sleep, dcb.error = original
+		assert sleeps, "con las comprobaciones apagadas el bucle duerme"
+		return did
+
+	was_checking, was_done = store.get("bot.check_updates"), store.state_get("update_check_done")
+	try:
+		store.state_set("update_check_done", True)
+		assert run(["0 4 * * *"]) == ["wait"], "a horas fijas, al reactivar se espera a la hora"
+		assert run([])[0] == "pass", "cada X horas, al reactivar se comprueba ya"
+	finally:
+		store.set("bot.check_updates", was_checking)
+		store.state_set("update_check_done", was_done)
+		_use_interval()
+
+
+def test_the_choice_that_is_not_in_force_is_marked_too():
+	"""With a mark only on the one in force, the other read as something that also applied."""
+	def marks():
+		rows = [row[0] for row in dcb.build_settings_update_when()[1].keyboard]
+		by_callback = {button.callback_data: button.text[0] for button in rows}
+		return by_callback["settingsUpdateEvery"], by_callback["settingsUpdateAtTimes"]
+	try:
+		_use_interval()
+		assert marks() == ("✅", "❌"), marks()
+		_use_times(["0 4 * * *"])
+		assert marks() == ("❌", "✅"), marks()
+	finally:
+		_use_interval()
+
+
+def test_both_choices_have_one_row_under_them_to_change_what_they_go_by():
+	"""
+	The interval had "change interval" under it and the times a button to remove
+	each one plus another to add: two halves of one choice that looked nothing
+	alike. Now each has its one row, and the times are removed where they are added.
+	"""
+	undo = _quiet_bot()
+	shown = []
+	original = dcb.render_settings
+	dcb.render_settings = lambda chat_id, message_id, screen="main": shown.append(screen)
+	try:
+		_use_interval()
+		assert len(dcb.build_settings_update_when()[1].keyboard) == 4
+		_use_times(["0 4 * * *", "40 4 * * *", "0 4 * * 1-5"])
+		text, markup = dcb.build_settings_update_when()
+		assert len(markup.keyboard) == 4, harness.keyboard_labels(markup)
+		assert "04:00 · 04:40 · 0 4 * * 1-5" in text
+
+		# Removed from the hours' screen, which stays up while a time is left.
+		dcb.remove_update_time(1, 1, "40 4 * * *")
+		dcb.remove_update_time(1, 1, "0 4 * * 1-5")
+		dcb.remove_update_time(1, 1, "0 4 * * *")
+		assert shown == ["update_time_pick", "update_time_pick", "update_when"], shown
+	finally:
+		dcb.render_settings = original
+		undo(); _use_interval()
+
+
+def test_choosing_the_interval_only_chooses_it():
+	"""
+	The button asked for the hours every time: going back to the interval from
+	fixed times meant typing the same number again. It only chooses now, and
+	changing the number is the row that appears under it.
+	"""
+	undo = _quiet_bot()
+	shown = []
+	original = dcb.render_settings
+	dcb.render_settings = lambda chat_id, message_id, screen="main": shown.append(screen)
+	try:
+		store.set("bot.check_update_every_hours", 6)
+		_use_times(["0 4 * * *"])
+		callbacks = harness.keyboard_callbacks(dcb.build_settings_update_when()[1])
+		assert "settingsUpdateEvery" in callbacks and "settingsAskInterval" not in callbacks
+		assert "settingsUpdateIntervalPick" not in callbacks, "a horas fijas el intervalo no tiene nada que cambiar"
+
+		dcb.choose_update_interval(1, 1)
+		assert shown == ["update_when"]
+		assert dcb.update_check_times() == [] and dcb.update_interval_hours() == 6
+		assert store.get("bot.check_update_times") == ["0 4 * * *"], "las horas se guardan para la próxima vez"
+		callbacks = harness.keyboard_callbacks(dcb.build_settings_update_when()[1])
+		assert "settingsUpdateIntervalPick" in callbacks
+		assert "settingsUpdateTimePick" not in callbacks
+	finally:
+		dcb.render_settings = original
+		undo(); _use_interval()
+
+
+def test_the_usual_intervals_are_buttons_and_any_other_is_typed():
+	undo = _quiet_bot()
+	original = dcb.render_settings
+	dcb.render_settings = lambda *a, **k: None
+	try:
+		_use_interval()
+		text, markup = dcb.build_settings_update_interval_pick()
+		labels = harness.keyboard_labels(markup)
+		assert "✅ 4 h" in labels and "12 h" in labels, labels
+		assert "settingsAskInterval" in harness.keyboard_callbacks(markup)
+
+		# Picking one is choosing the interval, from fixed times too.
+		_use_times(["0 4 * * *"])
+		dcb.set_update_interval(1, 1, "12")
+		assert dcb.update_interval_hours() == 12 and dcb.update_check_times() == []
+		assert "✅ 12 h" in harness.keyboard_labels(dcb.build_settings_update_interval_pick()[1])
+
+		for bad in ("5", "0", "x", ""):
+			dcb.set_update_interval(1, 1, bad)
+			assert dcb.update_interval_hours() == 12, bad
+
+		# A typed one marks none of the buttons.
+		assert dcb.apply_settings_text_value("check_update_every_hours", "0.5") is not None
+		assert not [label for label in harness.keyboard_labels(dcb.build_settings_update_interval_pick()[1]) if label.startswith("✅")]
+	finally:
+		dcb.render_settings = original
+		undo(); _use_interval()
 
 
 def test_at_fixed_times_the_interval_does_not_end_the_wait():
@@ -499,7 +824,7 @@ def test_at_fixed_times_the_bot_does_not_check_on_start():
 	original = (dcb.DockerUpdateMonitor._check_fleet, dcb.wait_for_next_update_check)
 	was_done = store.state_get("update_check_done")
 
-	def wait():
+	def wait(since=None):
 		raise Waited()
 
 	def run():
@@ -800,6 +1125,7 @@ def test_every_settings_screen_offers_back_and_close():
 		"updates": dcb.build_settings_updates()[1],
 		"update_when": dcb.build_settings_update_when()[1],
 		"update_time_pick": dcb.build_settings_update_time_pick()[1],
+		"update_interval_pick": dcb.build_settings_update_interval_pick()[1],
 		"language": dcb.build_language_keyboard(),
 		"columns": harness.capture_edit(dcb, dcb.show_settings_columns, 1, 2)[1],
 	}
@@ -1103,7 +1429,7 @@ def test_the_update_daemon_checks_the_fleet_and_then_waits():
 	# The pass marks the first check done; left so, later tests would inherit it.
 	was_done = store.state_get("update_check_done")
 
-	def wait():
+	def wait(since=None):
 		raise Waited()
 
 	def run():
@@ -1151,7 +1477,7 @@ def test_a_pass_that_fails_does_not_end_the_update_checks():
 		passes.append(cold_cache)
 		raise OSError("No space left on device")
 
-	def wait():
+	def wait(since=None):
 		waits.append(1)
 		if len(waits) >= 2:
 			raise Waited()
@@ -5647,10 +5973,30 @@ def test_the_snapshot_never_carries_names_or_addresses():
 		assert secret not in sent, secret
 	assert metrics["hosts"] == 2 and metrics["hosts_paused"] == 1 and metrics["hosts_ssh"] == 1
 	assert metrics["notification_channel"] is True
-	# Only numbers, yes/no and the two closed lists the manifest declares.
+	# Only numbers, yes/no and the three closed lists the manifest declares.
 	for key, value in metrics.items():
 		if isinstance(value, str):
-			assert key in ("language", "containers"), key
+			assert key in ("language", "containers", "check_update_mode"), key
+
+
+def test_the_snapshot_says_which_way_the_checks_go_and_never_the_times():
+	"""
+	At fixed times the interval is a number kept from before that nothing uses:
+	sent, it counted as somebody checking every so many hours.
+	"""
+	try:
+		_use_interval()
+		metrics = dcb.collect_telemetry_metrics()
+		assert metrics["check_update_mode"] == "interval" and metrics["check_update_every_hours"] == 4
+
+		_use_times(["30 4 * * *", "0 4 * * 1-5"])
+		metrics = dcb.collect_telemetry_metrics()
+		assert metrics["check_update_mode"] == "times"
+		assert "check_update_every_hours" not in metrics
+		sent = json.dumps(metrics)
+		assert "30 4" not in sent and "1-5" not in sent and "04:30" not in sent, sent
+	finally:
+		_use_interval()
 
 
 def test_containers_are_counted_in_ranges():
@@ -7122,7 +7468,7 @@ def test_info_says_what_a_new_version_does_and_a_tap_moves_it_on():
 	"""
 	ref = dcb.make_ref("h_local", "abc12")
 	markup = dcb.info_markup(ref, True, False, ("auto", None, "ignore"))
-	assert harness.keyboard_callbacks(markup) == [f"confirmUpdate|{ref}", f"infoSetUpdates|i|{ref}", "cerrar"]
+	assert harness.keyboard_callbacks(markup) == [f"confirmUpdate|{ref}", f"infoSetUpdates|i|{ref}", "infoBack", "cerrar"]
 	row = harness.keyboard_labels(markup)[1]
 	assert row.startswith("🤖") and dcb.get_text("button_updates_auto") in row, row
 	assert harness.keyboard_callbacks(dcb.info_markup(ref, False, False, (None, None, "auto")))[0] == f"infoSetUpdates|a|{ref}"
@@ -7130,7 +7476,7 @@ def test_info_says_what_a_new_version_does_and_a_tap_moves_it_on():
 	labelled = harness.keyboard_labels(dcb.info_markup(ref, False, False, ("ignore", dcb.LABEL_IGNORE_CHECK_UPDATES, None)))
 	assert labelled[0].startswith("🏷️"), labelled
 	# An /info that could not be gathered has nothing to set.
-	assert harness.keyboard_callbacks(dcb.info_markup(ref, False, False, None)) == ["cerrar"]
+	assert harness.keyboard_callbacks(dcb.info_markup(ref, False, False, None)) == ["infoBack", "cerrar"]
 
 
 def test_tapping_in_info_goes_round_the_three_and_shows_it_in_place():
@@ -7152,7 +7498,7 @@ def test_tapping_in_info_goes_round_the_three_and_shows_it_in_place():
 			tap()
 			seen.append(store.container_update_mode("h_local", "plex"))
 		assert seen == ["auto", "ignore", None], seen
-		assert harness.keyboard_callbacks(repainted[-1]) == [f"infoSetUpdates|a|{ref}", f"infoSetNotifications|p|{ref}", "cerrar"]
+		assert harness.keyboard_callbacks(repainted[-1]) == [f"infoSetUpdates|a|{ref}", f"infoSetNotifications|p|{ref}", "infoBack", "cerrar"]
 		assert answered[-1] == (None, False)
 		# The same button pressed twice before the repaint lands once.
 		callbacks.cb_infoSetUpdates(callback_registry.Context(
@@ -7227,7 +7573,7 @@ def test_the_per_container_screens_fit_and_keep_their_message():
 				assert len(data.encode()) <= 64, data
 				spec, _args = callback_registry.parse(data)
 				# /info's own buttons hand the message over, as they always have.
-				assert spec.keeps_message or spec.name in ("cerrar", "confirmUpdate", "run"), spec.name
+				assert spec.keeps_message or spec.name in ("cerrar", "confirmUpdate", "run", "infoBack"), spec.name
 		# A long list goes a page at a time.
 		assert "ctrPage|h_local|1" in harness.keyboard_callbacks(screens[1])
 	finally:
@@ -7533,7 +7879,7 @@ def test_the_first_check_is_remembered_once_it_has_written_something():
 	class Waited(Exception):
 		pass
 
-	def wait():
+	def wait(since=None):
 		raise Waited()
 
 	original = (dcb.DockerUpdateMonitor._check_fleet, dcb.wait_for_next_update_check)
@@ -8453,12 +8799,21 @@ def test_a_command_from_start_is_painted_on_the_menu_and_goes_back_to_it():
 		assert _nav(edits[0][4]) == ["startCategory|system", "cerrar"], _nav(edits[0][4])
 		assert dcb.start_origin(admin, 700) == "system"
 
-		# The next screen of the command is an edit of its own, and has no
-		# Back of its own either: it still goes to where the command was.
+		# The next screen of the command is an edit of its own, and goes back
+		# one screen, to the choice of host: with the Back of /start it went
+		# past it, and the wrong machine picked meant starting over.
 		calls.clear()
 		_press_as_admin(f"pruneHost|{HOST_FIXTURE[0]['id']}", 700)
 		edits = [args for name, args in calls if name == "_edit_message_text_direct"]
+		assert edits and _nav(edits[-1][4]) == ["pruneHosts", "cerrar"], calls
+		assert dcb.start_origin(admin, 700) == "system"
+
+		# From the choice of host, which is the first of the command, to /start.
+		calls.clear()
+		_press_as_admin("pruneHosts", 700)
+		edits = [args for name, args in calls if name == "_edit_message_text_direct"]
 		assert edits and _nav(edits[-1][4]) == ["startCategory|system", "cerrar"], calls
+		assert f"pruneHost|{HOST_FIXTURE[0]['id']}" in harness.keyboard_callbacks(edits[-1][4])
 
 		# And going back forgets where it came from.
 		calls.clear()
@@ -8579,11 +8934,119 @@ def test_what_replaces_a_menu_from_start_keeps_the_way_back():
 		sends = [args for name, args in calls if name == "_send_message_direct"]
 		with_buttons = [args for args in sends if args[2] is not None]
 		if with_buttons:
-			assert _nav(with_buttons[-1][2]) == ["startCategory|automation", "cerrar"], _nav(with_buttons[-1][2])
+			# The list has a Back of its own, to the menu of /schedule, and it
+			# is that menu that goes back to /start.
+			assert _nav(with_buttons[-1][2]) == ["schedMenu", "cerrar"], _nav(with_buttons[-1][2])
 		# Nothing is left pending for whoever is handled next on this thread.
 		assert dcb.pending_start_origin() is None
 	finally:
 		dcb.message_queue.add_message = original
+
+
+def test_back_from_info_goes_to_the_list_of_containers():
+	"""
+	A container's /info only closed: no way back typed as /info, and from
+	/start the Back of /start, past the list it was picked from.
+	"""
+	sent = []
+	original = (dcb.send_picker, dcb.delete_message)
+	dcb.send_picker = lambda action: sent.append((action, dcb.pending_start_origin()))
+	dcb.delete_message = lambda *a, **k: None
+	admin = int(str(dcb.TELEGRAM_ADMIN).split(",")[0])
+	try:
+		assert _nav(dcb.info_markup("h_local:abc12", False, False, None)) == ["infoBack", "cerrar"]
+		_press_as_admin("infoBack", 720)
+		assert sent == [("Info", None)], sent
+		# From /start the list keeps the way back there, which the /info gave up.
+		dcb.set_start_origin(admin, 721, "containers")
+		_press_as_admin("infoBack", 721)
+		assert sent[-1] == ("Info", "containers"), sent
+	finally:
+		dcb.send_picker, dcb.delete_message = original
+		dcb.withdraw_start_menu()
+
+
+def test_with_several_hosts_prune_and_ports_go_back_to_the_choice_of_host():
+	"""With one host there was no choice, and nothing to go back to: they only close."""
+	sent = []
+	original = dcb.send_message
+	dcb.send_message = lambda chat_id=None, message=None, reply_markup=None, **k: sent.append(reply_markup)
+	try:
+		_with_hosts([HOST_FIXTURE[0]], unreachable=())
+		assert _nav(dcb.prune_types_keyboard("h_local")) == ["cerrar"]
+		dcb.show_container_ports("h_local")
+		assert _nav(sent[-1]) == ["cerrar"]
+		_restore_hosts()
+
+		_with_hosts(HOST_FIXTURE, unreachable=())
+		assert _nav(dcb.prune_types_keyboard("h_nas")) == ["pruneHosts", "cerrar"]
+		dcb.show_container_ports("h_nas")
+		assert _nav(sent[-1]) == ["portsHosts", "cerrar"]
+		# The choice of host is the first screen of each: only out.
+		assert _nav(dcb.prune_hosts_keyboard()) == ["cerrar"]
+		_press_as_admin("portsHosts", 730)
+		assert f"portsHost|{HOST_FIXTURE[0]['id']}" in harness.keyboard_callbacks(sent[-1])
+		assert _nav(sent[-1]) == ["cerrar"]
+	finally:
+		dcb.send_message = original
+		_restore_hosts()
+
+
+def test_inside_a_compose_project_there_is_always_back_and_close():
+	"""
+	The services of a project in /compose had Back and no Close, and the info
+	of a project in /info Close and no Back: half a navigation row each.
+	"""
+	import callbacks
+	edits = []
+	project = MagicMock(containers=[], services={})
+	original = (dcb.edit_message_text, dcb.project_info_or_none, dcb.manager, dcb.save_container_cache)
+	dcb.edit_message_text = lambda text, chat_id, message_id, reply_markup=None, **_: edits.append(reply_markup)
+	dcb.project_info_or_none = lambda host_id, name: project
+	dcb.manager = lambda host_id: MagicMock(get_project_info_formatted=lambda name: "info")
+	dcb.save_container_cache = lambda *a, **k: None
+	try:
+		ctx = MagicMock(chatId=1, messageId=2, hostId="h_local", containerName="media")
+		callbacks.cb_enterComposeProject(ctx)
+		assert _nav(edits[-1]) == ["backToComposeLevel1", "cerrar"]
+		callbacks.cb_showProjectInfo(ctx)
+		back, close = _nav(edits[-1])
+		assert close == "cerrar" and back == f"enterInfoProject|{dcb.register_project_hash('media', 'h_local')}", back
+		spec, args = dcb.callback_registry.parse(back)
+		assert spec.keeps_message and len(back.encode()) <= 64
+	finally:
+		dcb.edit_message_text, dcb.project_info_or_none, dcb.manager, dcb.save_container_cache = original
+
+
+def test_back_from_a_task_of_schedule_goes_one_screen_at_a_time():
+	"""
+	Opened from /start, a task and the list it is picked from only closed, so
+	both were given the Back of /start: from a task, two screens too far.
+	Each goes back one screen, and only the menu of /schedule goes to /start.
+	"""
+	import schedules
+	calls, add_message = _queue_recorder()
+	original = dcb.message_queue.add_message
+	dcb.message_queue.add_message = add_message
+	admin = int(str(dcb.TELEGRAM_ADMIN).split(",")[0])
+	task = dcb.schedule_manager.add({"name": "volver", "cron": "@daily", "action": "mute", "minutes": 5})
+
+	def nav_after(press, message_id):
+		del calls[:]
+		dcb.set_start_origin(admin, message_id, "automation")
+		_press_as_admin(press, message_id)
+		assert dcb.pending_start_origin() is None
+		sends = [args for name, args in calls if name == "_send_message_direct" and args[2] is not None]
+		return _nav(sends[-1][2])
+
+	try:
+		assert nav_after(f"schedOpen|{task['id']}", 711) == ["schedPick|edit", "cerrar"]
+		assert nav_after("schedPick|edit", 712) == ["schedMenu", "cerrar"]
+		assert nav_after("schedPick|delete", 713) == ["schedMenu", "cerrar"]
+		assert nav_after("schedMenu", 714) == ["startCategory|automation", "cerrar"]
+	finally:
+		dcb.message_queue.add_message = original
+		dcb.schedule_manager.delete(task["id"])
 
 
 def test_the_way_back_is_added_once_and_beside_close():

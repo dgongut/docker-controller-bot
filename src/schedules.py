@@ -266,8 +266,9 @@ def pick_markup(purpose, page=0):
 	numbered = [InlineKeyboardButton(str(number), callback_data=f"{PICK_TARGETS[purpose]}|{task['id']}")
 				for number, task in enumerate(core.schedule_manager.all(), 1)]
 	add_page(markup, numbered, page, lambda n: f"schedPickPage|{purpose}|{n}", row_width=5)
-	markup.row(button("button_close", "cerrar"))
-	return markup
+	# Back to the menu it was opened from. With only a way to close, the Back a
+	# screen opened from /start is given went past the menu, to /start itself.
+	return core._add_navigation(markup, "schedMenu")
 
 
 def send_pick_list(purpose):
@@ -295,7 +296,10 @@ def send_task(task):
 		markup.add(button("schedule_button_disable", f"schedSwitch|{task['id']}|off"))
 	else:
 		markup.add(button("schedule_button_enable", f"schedSwitch|{task['id']}|on"))
-	markup.add(button("button_close", "cerrar"))
+	# Back to the list the task was picked from, one step, as every other Back.
+	# With only a way to close, the Back of a screen opened from /start took
+	# its place, and that one goes all the way to /start: two screens too far.
+	core._add_navigation(markup, "schedPick|edit")
 	core.send_message(message="\n".join(lines) + f"\n\n{get_text('schedule_edit_what')}", reply_markup=markup)
 
 
@@ -685,6 +689,11 @@ def pressed_state(ctx):
 @one_at_a_time
 def cb_schedAdd(ctx):
 	start(ctx.userId, {"task_id": None, "task": {}, "asking": None})
+
+
+@callback(name="schedMenu")
+def cb_schedMenu(ctx):
+	send_menu()
 
 
 @callback(name="schedPick", params=("field",))

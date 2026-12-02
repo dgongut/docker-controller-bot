@@ -102,6 +102,11 @@ def cb_compose(ctx):
 def cb_info(ctx):
 	core.info(ctx.containerId, ctx.containerName)
 
+@callback(name='infoBack')
+def cb_infoBack(ctx):
+	"""Back from a container's /info to the list it was picked from."""
+	core.send_picker("Info")
+
 @callback(
 	name='infoSetUpdates',
 	params=('value', 'containerId'),
@@ -519,13 +524,9 @@ def cb_enterComposeProject(ctx):
 
 	markup.add(*botones)
 
-	# Add back button
-	markup.add(
-		InlineKeyboardButton(
-			get_text("button_back"),
-			callback_data="backToComposeLevel1"
-		)
-	)
+	# Back and close, in one row, as inside a project of any other command:
+	# with only a way back, closing meant going back to the list first.
+	core._add_navigation(markup, "backToComposeLevel1")
 
 	# Save container cache for this project
 	core.save_container_cache(ctx.chatId, ctx.messageId, project_info.containers, ctx.hostId)
@@ -550,14 +551,11 @@ def cb_showProjectInfo(ctx):
 	# Get formatted project info
 	info_text = core.manager(ctx.hostId).get_project_info_formatted(project_name)
 
-	# Build keyboard with close button
+	# Back to the project it is the info of, whose services are one tap from
+	# here; with only a way to close, the next one meant /info all over again.
 	markup = InlineKeyboardMarkup(row_width=1)
-	markup.add(
-		InlineKeyboardButton(
-			get_text("button_close"),
-			callback_data="cerrar"
-		)
-	)
+	project_hash = core.register_project_hash(project_name, ctx.hostId)
+	core._add_navigation(markup, f"enterInfoProject|{project_hash}")
 
 	core.edit_message_text(
 		info_text,
@@ -617,6 +615,18 @@ def cb_deleteWholeProject(ctx):
 def cb_portsHost(ctx):
 	"""Shows one host's ports from the /ports host list."""
 	core.show_container_ports(ctx.value)
+
+
+@callback(name="portsHosts")
+def cb_portsHosts(ctx):
+	"""Back from one host's ports to the choice of host."""
+	core.send_ports_menu()
+
+
+@callback(name="pruneHosts", keeps_message=True)
+def cb_pruneHosts(ctx):
+	"""Back from one host's object types to the choice of host."""
+	core.render_prune_hosts(ctx.chatId, ctx.messageId)
 
 
 @callback(name="pruneHost", params=("value",), keeps_message=True)
@@ -921,6 +931,28 @@ def cb_settingsUpdateWhen(ctx):
 	core.render_settings(ctx.chatId, ctx.messageId, "update_when")
 
 @callback(
+	name='settingsUpdateEvery',
+	keeps_message=True,
+)
+def cb_settingsUpdateEvery(ctx):
+	core.choose_update_interval(ctx.chatId, ctx.messageId)
+
+@callback(
+	name='settingsUpdateIntervalPick',
+	keeps_message=True,
+)
+def cb_settingsUpdateIntervalPick(ctx):
+	core.render_settings(ctx.chatId, ctx.messageId, "update_interval_pick")
+
+@callback(
+	name='settingsUpdateIntervalSet',
+	params=('value',),
+	keeps_message=True,
+)
+def cb_settingsUpdateIntervalSet(ctx):
+	core.set_update_interval(ctx.chatId, ctx.messageId, ctx.value)
+
+@callback(
 	name='settingsAskInterval',
 )
 def cb_settingsAskInterval(ctx):
@@ -944,9 +976,10 @@ def cb_settingsUpdateTimePick(ctx):
 	name='settingsUpdateTimeToggle',
 	params=('value',),
 	keeps_message=True,
+	answer_immediately=False,
 )
 def cb_settingsUpdateTimeToggle(ctx):
-	core.toggle_update_hour(ctx.chatId, ctx.messageId, ctx.value)
+	core.toggle_update_hour(ctx.call.id, ctx.chatId, ctx.messageId, ctx.value)
 
 @callback(
 	name='settingsUpdateTimeType',
