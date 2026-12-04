@@ -490,7 +490,8 @@ def test_a_message_about_one_host_says_which():
 LOCK_HOLDERS = {
 	"host_registry.py": {"store", "logger", "docker", "paramiko", "shutil",
 							"threading", "time", "uuid", "json", "os",
-							"io", "select", "socket"},
+							"io", "select", "socket", "urllib", "signal",
+							"subprocess"},
 }
 
 

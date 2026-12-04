@@ -620,6 +620,200 @@ def test_building_an_ssh_host_keeps_its_connection():
 		without_paramiko(state)
 
 
+def test_a_url_without_a_port_leaves_it_to_the_ssh_config():
+	"""
+	The SDK completes ssh://nas with :22 and passes -p 22, which wins over the
+	Port of ~/.ssh/config: `ssh nas` worked and ssh://nas timed out on the 22.
+	A port that was written is still passed, 22 included.
+	"""
+	import io
+	import subprocess
+	from docker.utils import parse_host
+	from docker.transport.sshconn import SSHHTTPAdapter
+	state = with_paramiko()
+	original = subprocess.Popen
+	opened = []
+	try:
+		def dialled(url, tell=True):
+			# The URL as the SDK's client hands it to its adapter.
+			adapter = SSHHTTPAdapter(parse_host(url), timeout=30, shell_out=True)
+			client = MagicMock()
+			client.api._custom_adapter = adapter
+			if tell:
+				host_registry._reuse_ssh_connections(client, "h_nas", url)
+			else:
+				host_registry._reuse_ssh_connections(client, "h_nas")
+			calls = []
+
+			def popen(args, **kwargs):
+				calls.append(args)
+				# A pipe, because the bot reads the process's stdout by its
+				# descriptor.
+				read_end, write_end = os.pipe()
+				os.close(write_end)
+				process = MagicMock()
+				process.stdout = io.open(read_end, "rb", buffering=0)
+				process.stderr = io.BytesIO()
+				opened.append(process.stdout)
+				return process
+
+			subprocess.Popen = popen
+			conn = adapter.get_connection("http+docker://ssh/version")._new_conn()
+			conn.connect()
+			return calls[0]
+
+		assert dialled("ssh://nas") == ["ssh", "--", "nas", "docker system dial-stdio"]
+		assert dialled("ssh://root@nas") == ["ssh", "-l", "root", "--", "nas", "docker system dial-stdio"]
+		assert dialled("ssh://root@nas:5858") == ["ssh", "-l", "root", "-p", "5858", "--", "nas", "docker system dial-stdio"]
+		assert dialled("ssh://nas:22") == ["ssh", "-p", "22", "--", "nas", "docker system dial-stdio"]
+		# Without the URL as it was written there is no telling, and the SDK's
+		# port stays.
+		assert dialled("ssh://nas", tell=False) == ["ssh", "-p", "22", "--", "nas", "docker system dial-stdio"]
+	finally:
+		subprocess.Popen = original
+		for pipe in opened:
+			pipe.close()
+		without_paramiko(state)
+
+
+def test_building_an_ssh_host_asks_for_the_version_over_its_own_connection():
+	"""
+	Built with no version, the SDK asks the daemon for it from inside the
+	constructor, over a connection of its own: before the port was left to
+	ssh, so ssh://nas still dialled the 22 there, and a handshake more.
+	"""
+	import docker
+	from docker.constants import MINIMUM_DOCKER_API_VERSION
+	state = with_paramiko()
+	original = docker.DockerClient
+	built = {}
+	client = MagicMock()
+
+	def sdk(**kwargs):
+		built.update(kwargs)
+		client.api._custom_adapter = _ssh_adapter()
+		return client
+
+	docker.DockerClient = sdk
+	try:
+		client.api._retrieve_server_version.return_value = "1.51"
+		assert host_registry._build_client({"id": "h_nas", "alias": "nas", "url": "ssh://nas"}) is client
+		assert built["version"] == MINIMUM_DOCKER_API_VERSION, "a version, so that building it dials nothing"
+		assert client.api._version == "1.51"
+
+		# A daemon that does not answer is the host that is unavailable, as
+		# it was when the constructor asked.
+		client.api._retrieve_server_version.side_effect = docker.errors.DockerException("Error while fetching server API version: no")
+		try:
+			host_registry._build_client({"id": "h_nas", "alias": "nas", "url": "ssh://nas"})
+			raise AssertionError("an ssh host that does not answer was built")
+		except host_registry.HostUnavailable as e:
+			assert "fetching server API version" in str(e)
+
+		# Only ssh:// hosts: the others are built as they always were.
+		built.clear()
+		host_registry._build_client({"id": "h_tcp", "alias": "tcp", "url": "tcp://nas:2375"})
+		assert "version" not in built
+	finally:
+		docker.DockerClient = original
+		without_paramiko(state)
+
+
+def test_a_failed_ssh_connection_is_told_with_what_ssh_said():
+	"""
+	The SDK only sees the pipe to ssh break, so a wrong port, a key that is not
+	authorised and a machine missing from known_hosts were all "Broken pipe" in
+	the chat, with the line that said which only in the container's log.
+	"""
+	import subprocess
+	from docker.transport.sshconn import SSHHTTPAdapter
+	state = with_paramiko()
+	original = subprocess.Popen
+	waited = host_registry.SSH_COMPLAINT_WAIT_SECONDS
+	started = []
+	try:
+		def reason_after(script):
+			adapter = SSHHTTPAdapter("ssh://root@nas", timeout=30, shell_out=True)
+			client = MagicMock()
+			client.api._custom_adapter = adapter
+			host_registry._reuse_ssh_connections(client, "h_nas", "ssh://root@nas")
+
+			def popen(args, **kwargs):
+				assert kwargs["stderr"] == subprocess.PIPE
+				process = original(["sh", "-c", script], **kwargs)
+				started.append(process)
+				return process
+
+			subprocess.Popen = popen
+			adapter.get_connection("http+docker://ssh/version")._new_conn().connect()
+			return host_registry.failure_reason(client, BrokenPipeError(32, "Broken pipe"))
+
+		said = "ssh: connect to host nas port 22: Connection refused"
+		assert reason_after(f"echo '{said}' >&2; exit 255") == said
+		# The last line is the one that says it; what came before is context.
+		assert reason_after("echo 'No ED25519 host key is known for nas' >&2; echo 'Host key verification failed.' >&2; exit 255") == "Host key verification failed."
+		# Nothing said, or nothing wrong with ssh: the error as it came.
+		assert reason_after("exit 255") == "[Errno 32] Broken pipe"
+		assert reason_after("echo 'Warning: Permanently added nas' >&2; exit 0") == "[Errno 32] Broken pipe"
+		# Still running: ssh has not given up, so it is not what failed. Asked
+		# without the second it would otherwise give the process to end.
+		host_registry.SSH_COMPLAINT_WAIT_SECONDS = 0.05
+		assert reason_after("echo 'Warning: something' >&2; sleep 30") == "[Errno 32] Broken pipe"
+
+		# Not an ssh client, or one the bot did not get to change.
+		assert host_registry.failure_reason(MagicMock(), ValueError("no")) == "no"
+		assert host_registry.failure_reason(None, ValueError("no")) == "no"
+	finally:
+		host_registry.SSH_COMPLAINT_WAIT_SECONDS = waited
+		subprocess.Popen = original
+		for process in started:
+			if process.poll() is None:
+				process.kill()
+			process.wait()
+			process.stdin.close()
+			process.stdout.close()
+		without_paramiko(state)
+
+
+def test_building_an_ssh_host_that_fails_gives_what_ssh_said():
+	"""Through _build_client, which is what adding a host and probing one go through."""
+	import docker
+	state = with_paramiko()
+	original = docker.DockerClient
+	client = MagicMock()
+	said = []
+
+	def sdk(**kwargs):
+		client.api._custom_adapter = _ssh_adapter()
+		if said:
+			client.api._custom_adapter.ssh_complaint = lambda: said[0]
+		return client
+
+	docker.DockerClient = sdk
+	try:
+		client.api._retrieve_server_version.side_effect = docker.errors.DockerException("Error while fetching server API version: Broken pipe")
+		for verify in (False, True):
+			try:
+				host_registry._build_client({"id": "h_nas", "alias": "nas", "url": "ssh://nas"}, verify=verify)
+				raise AssertionError("built")
+			except host_registry.HostUnavailable as e:
+				# No ssh process was started here, so it has nothing to add.
+				assert e.reason == "Error while fetching server API version: Broken pipe"
+		said.append("root@nas: Permission denied (publickey).")
+		real = host_registry._reuse_ssh_connections
+		host_registry._reuse_ssh_connections = lambda *args: None
+		try:
+			host_registry._build_client({"id": "h_nas", "alias": "nas", "url": "ssh://nas"})
+			raise AssertionError("built")
+		except host_registry.HostUnavailable as e:
+			assert e.reason == "root@nas: Permission denied (publickey)."
+		finally:
+			host_registry._reuse_ssh_connections = real
+	finally:
+		docker.DockerClient = original
+		without_paramiko(state)
+
+
 def test_a_closed_ssh_pool_is_opened_again_on_the_next_request():
 	"""
 	drop() closes a failing host's clients, but whoever already holds one goes

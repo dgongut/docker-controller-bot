@@ -20,9 +20,12 @@ import io
 import os
 import select
 import shutil
+import signal
 import socket
+import subprocess
 import threading
 import time
+from urllib.parse import urlparse
 
 import store
 from logger import debug, warning
@@ -322,6 +325,14 @@ def _build_client(entry, verify=False, timeout=None):
 		# is debugged the same way.
 		kwargs["use_ssh_client"] = True
 
+		# With no version given the SDK asks the daemon for it while the
+		# client is being built, over a connection of its own: one more ssh
+		# handshake, and one made before _reuse_ssh_connections has had its
+		# say on the port. It is given the oldest it accepts to be built
+		# without dialling, and the real one is asked for below.
+		from docker.constants import MINIMUM_DOCKER_API_VERSION
+		kwargs["version"] = MINIMUM_DOCKER_API_VERSION
+
 	# TLS for a tcp:// host. The certificates are files mapped into the
 	# container; only their paths are ever stored.
 	certs = entry.get("tls") or {}
@@ -342,15 +353,22 @@ def _build_client(entry, verify=False, timeout=None):
 	except Exception as e:
 		raise HostUnavailable(host_id, str(e))
 	if url.startswith("ssh://"):
-		_reuse_ssh_connections(built, host_id)
+		_reuse_ssh_connections(built, host_id, url)
+		try:
+			_negotiate_api_version(built)
+		except Exception as e:
+			reason = failure_reason(built, e)
+			_close((("", built),), host_id)
+			raise HostUnavailable(host_id, reason)
 	if verify:
 		try:
 			built.ping()
 		except Exception as e:
 			# Built and then failed: over ssh that client already has a
 			# process behind it, which nobody would ever close.
+			reason = failure_reason(built, e)
 			_close((("", built),), host_id)
-			raise HostUnavailable(host_id, str(e))
+			raise HostUnavailable(host_id, reason)
 	return built
 
 
@@ -413,7 +431,87 @@ class _TimedPipe(io.RawIOBase):
 		return os.readv(self._fd, [buffer])
 
 
-def _reuse_ssh_connections(client, host_id):
+# How many of the last lines an ssh process wrote to stderr are kept, and how
+# long a failed request waits for that process to end and say why.
+SSH_STDERR_LINES = 5
+SSH_COMPLAINT_WAIT_SECONDS = 1.0
+
+
+def _follow_ssh_stderr(process, lines):
+	"""
+	Reads what an ssh process writes to stderr until it ends: every line goes
+	on to the bot's own stderr, where it went when ssh inherited it, and the
+	last few are kept for whoever asks why the connection failed.
+	"""
+	try:
+		for raw in iter(process.stderr.readline, b""):
+			try:
+				os.write(2, raw)
+			except OSError:
+				pass
+			text = raw.decode("utf-8", "replace").strip()
+			if text:
+				lines.append(text)
+				del lines[:-SSH_STDERR_LINES]
+	except Exception:
+		# The pipe closed under it: the process is gone, and so is the reason
+		# to read.
+		pass
+	finally:
+		try:
+			process.stderr.close()
+		except Exception:
+			pass
+
+
+def failure_reason(client, error):
+	"""
+	Why a request to a host failed, in the words most likely to say what to fix.
+
+	Over ssh:// the SDK only knows that the pipe to the ssh process broke
+	—"Broken pipe", "Remote end closed connection"—, which is the same for a
+	wrong port, a key that is not authorised and a machine missing from
+	known_hosts. ssh said which on its way out, and that line is the reason:
+	the one `ssh machine docker version` would have printed. For everything
+	else, and for an ssh process that is still running or said nothing, it is
+	the error as it came.
+	"""
+	adapter = getattr(getattr(client, "api", None), "_custom_adapter", None)
+	complaint = None
+	try:
+		complaint = vars(adapter).get("ssh_complaint")
+	except TypeError:
+		pass
+	said = complaint() if complaint else None
+	return said or str(error)
+
+
+def _negotiate_api_version(client):
+	"""
+	Asks the daemon which API version it speaks, as the SDK does when a client
+	is built with none: the same request, the same errors, the same refusal of
+	a daemon older than it supports.
+	"""
+	from docker.constants import MINIMUM_DOCKER_API_VERSION
+	from docker.errors import InvalidVersion
+	from docker.utils import version_lt
+
+	version = client.api._retrieve_server_version()
+	if isinstance(version, str) and version_lt(version, MINIMUM_DOCKER_API_VERSION):
+		raise InvalidVersion(f"API versions below {MINIMUM_DOCKER_API_VERSION} are no longer supported by this library.")
+	client.api._version = version
+
+
+def _names_a_port(url):
+	"""Whether an ssh:// URL says which port to dial, as in ssh://nas:5858."""
+	try:
+		return urlparse(url).port is not None
+	except ValueError:
+		# A port it cannot read is still one somebody wrote: ssh gets to say so.
+		return True
+
+
+def _reuse_ssh_connections(client, host_id, url=None):
 	"""
 	Makes an ssh:// client keep its connection between requests.
 
@@ -439,6 +537,16 @@ def _reuse_ssh_connections(client, host_id):
 	(see _TimedPipe), and a pool that was closed is opened again on the next
 	request, as tcp:// and unix:// already do.
 
+	The process's stderr is read too (see _follow_ssh_stderr), so a failed
+	connection can be told with what ssh said and not with the broken pipe
+	the SDK saw: failure_reason asks the adapter for it.
+
+	And the port is left to ssh when `url`, the host's URL as it was written,
+	names none. The SDK completes such a URL with :22 and passes it as -p 22,
+	which wins over the Port of ~/.ssh/config: `ssh nas` reached a machine
+	that ssh://nas could not. A port that was written is passed as it always
+	was, 22 included.
+
 	Returns whether the client was changed; False for a client that does not
 	dial through the ssh binary, which the SDK already pools.
 	"""
@@ -449,6 +557,10 @@ def _reuse_ssh_connections(client, host_id):
 		return False
 	if not isinstance(adapter, SSHHTTPAdapter) or adapter.ssh_client is not None:
 		return False
+
+	port_left_to_ssh = url is not None and not _names_a_port(url)
+	# The socket dialled last: the one whose ssh process a failure is about.
+	latest = []
 
 	class Stdout:
 		"""
@@ -475,11 +587,35 @@ def _reuse_ssh_connections(client, host_id):
 	class ReusableSocket(SSHSocket):
 		def __init__(self, host):
 			super().__init__(host)
+			if port_left_to_ssh:
+				# The :22 the SDK added, not one anybody chose.
+				self.port = None
 			self._reader = None
 			self._untimed = False
+			self._said = []
+			self._listener = None
 
 		def connect(self, **kwargs):
-			super().connect(**kwargs)
+			# The SDK's own connect(), with stderr piped as well: it leaves
+			# stderr to be inherited, and what ssh says there is the only
+			# place the reason for a failure is ever given.
+			args = ["ssh"]
+			if self.user:
+				args += ["-l", self.user]
+			if self.port:
+				args += ["-p", self.port]
+			args += ["--", self.host, "docker system dial-stdio"]
+			env = dict(os.environ)
+			env.pop("LD_LIBRARY_PATH", None)
+			env.pop("SSL_CERT_FILE", None)
+			self.proc = subprocess.Popen(
+				args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+				preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN))
+			self._listener = threading.Thread(
+				target=_follow_ssh_stderr, args=(self.proc, self._said),
+				name=f"ssh-stderr-{host_id}", daemon=True)
+			self._listener.start()
+			latest[:] = [self]
 			# One reader per process, shared by every response read from it
 			# and by the raw stream of an exec, so nothing one of them has
 			# buffered is lost to the other.
@@ -508,6 +644,23 @@ def _reuse_ssh_connections(client, host_id):
 				return self._reader.read(n)
 			finally:
 				self._untimed = False
+
+		def complaint(self):
+			"""The last thing the ssh process said, when it has ended in an error."""
+			process = self.proc
+			if process is None:
+				return None
+			try:
+				# A request fails the moment the pipe breaks, which can be a
+				# moment before the process is done.
+				if process.wait(timeout=SSH_COMPLAINT_WAIT_SECONDS) == 0:
+					return None
+			except Exception:
+				# Still running: whatever failed, ssh has not given up.
+				return None
+			if self._listener is not None:
+				self._listener.join(SSH_COMPLAINT_WAIT_SECONDS)
+			return self._said[-1] if self._said else None
 
 		def close(self):
 			try:
@@ -563,6 +716,8 @@ def _reuse_ssh_connections(client, host_id):
 	try:
 		open_pool()
 		adapter.get_connection = get_connection
+		# In the adapter's own attributes, which is where failure_reason looks.
+		adapter.ssh_complaint = lambda: latest[0].complaint() if latest else None
 	except Exception as e:
 		# Never a reason not to reach the host: without it, every request
 		# merely pays the handshake, as it did before.
@@ -842,6 +997,7 @@ def status_snapshot(deadline_seconds=PROBE_TIMEOUT_SECONDS, entries=None):
 	def check(entry):
 		host_id = entry["id"]
 		broken = False
+		connection = None
 		try:
 			connection = probe_client(host_id)
 			connection.ping()
@@ -850,7 +1006,7 @@ def status_snapshot(deadline_seconds=PROBE_TIMEOUT_SECONDS, entries=None):
 			outcome = (False, e.reason)
 		except Exception as e:
 			broken = True
-			outcome = (False, str(e))
+			outcome = (False, failure_reason(connection, e))
 		with _probe_lock:
 			# A check started before the host's URL changed says nothing about
 			# the new one: change_url forgot it, and it must neither answer

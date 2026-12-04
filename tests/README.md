@@ -75,7 +75,7 @@ de otra plataforma necesita QEMU registrado, que Docker Desktop ya trae.
 cada tag y en cada pull request:
 
 - `unit`: Python 3.14 con solo `requirements.txt`.
-- `unit-alpine`: lo mismo sobre `alpine:3.24.4` con paramiko y ssh de apk, que
+- `unit-alpine`: lo mismo sobre `alpine:3.25.0` con paramiko y ssh de apk, que
   es lo que corre en producción.
 - `docker`: `--docker` en `ubuntu-26.04` (Docker 29 y Compose 5) y en
   `ubuntu-24.04` (Docker 28 y Compose 2). Docker no se porta igual en todas
