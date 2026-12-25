@@ -95,9 +95,6 @@ LANGUAGE_NAMES = {
     "CAT": "Català",
 }
 DONORS_URL = "https://donate.dgongut.com/donors.json"
-ICON_CONTAINER_MARK_FOR_UPDATE = "➕"
-ICON_CONTAINER_MARKED_FOR_UPDATE = "✅"
-ICON_CONTAINER_ACTION_DONE = "✅"
 
 # LABELS
 LABEL_IGNORE_CHECK_UPDATES = "DCB-Ignore-Check-Updates"

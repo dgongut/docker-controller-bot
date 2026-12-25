@@ -19,7 +19,7 @@ container outside Compose was left inside the dead one.
 	python3 tests/run_all.py --docker
 
 Needs a daemon on /var/run/docker.sock, and pulls `registry:2` and
-`alpine:3.25.0` the first time. Updates need a registry to pull the "new"
+`alpine:3.25.1` the first time. Updates need a registry to pull the "new"
 image from, so one runs on 127.0.0.1:55000 for the duration.
 
 Only what these tests create is touched: every container, network and volume
@@ -29,6 +29,7 @@ what has both.
 
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,7 +53,7 @@ LABEL = {"dcbtest": "1"}
 REGISTRY_NAME = f"{PREFIX}registry"
 REGISTRY = "localhost:55000"
 IMAGE = f"{REGISTRY}/dcbtest/app"
-BASE = "alpine:3.25.0"
+BASE = "alpine:3.25.1"
 
 # PID 1 ignores SIGTERM unless it says otherwise, and every stop would then
 # wait out its whole grace period: minutes, across the file.
@@ -581,6 +582,11 @@ def test_a_container_started_with_rm_is_refused_not_lost():
 _bot = None
 
 
+def _words(message):
+	"""A message without its markup."""
+	return re.sub(r"<[^>]+>", "", message)
+
+
 def _load():
 	global _bot
 	if _bot is None:
@@ -713,8 +719,8 @@ def test_a_single_update_through_the_bot_ends_in_its_summary():
 		core.update_container(_ref(core, container), container.name)
 		# The test image is called `app` and sets APP_VERSION: the variable
 		# named after the image, which is how official images say it.
-		assert sent[-1] == (core.get_text("updated_one") + f"\n🐳 <b>{container.name}</b>"
-							"\n   <code>1</code> → <b><code>2</code></b>"), sent
+		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{container.name}</td>"
+							"<td>1 → <b>2</b></td></tr>\n</table>"), sent
 		assert fetch("single").id != container.id
 	finally:
 		cleanup()
@@ -1401,22 +1407,22 @@ def test_an_update_says_which_version_it_goes_from_and_to():
 
 		core.manager_for(ref).force_check_update(core.ref_id(ref))
 		assert core.store.update_versions(core.ref_host(ref), container.name) == ("1.4.2", "2.0.0")
-		announced = [m for m in sent if m and core.get_text("available_update", container.name) in m]
-		assert announced and "<code>1.4.2</code> → <b><code>2.0.0</code></b>" in announced[-1], sent
+		announced = [m for m in sent if m and core.get_text("available_update") in m]
+		assert announced and "1.4.2 → <b>2.0.0</b>" in announced[-1], sent
 
 		comparison = core.get_image_comparison(ref, container.name)
 		assert (comparison["current_version"], comparison["new_version"]) == ("1.4.2", "2.0.0"), comparison
 		body = core.comparison_body(comparison)
 		assert core.get_text("update_major_short") in body, body
-		assert comparison["new_age_days"] is not None, comparison
+		assert comparison["new_age_days"] is not None and comparison["new_created_at"] > time.time() - 86400, comparison
 		assert comparison["release_notes_url"].startswith("https://github.com/dgongut/docker-controller-bot/releases")
 
 		assert "1.4.2" in core.available_updates_text([(ref, container.name)])
 
 		sent.clear()
 		core.update_container(ref, container.name)
-		assert sent[-1] == (core.get_text("updated_one") + f"\n🐳 <b>{container.name}</b>"
-							"\n   <code>1.4.2</code> → <b><code>2.0.0</code></b>"), sent[-1]
+		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{container.name}</td>"
+							"<td>1.4.2 → <b>2.0.0</b></td></tr>\n</table>"), sent[-1]
 	finally:
 		cleanup()
 
@@ -1447,7 +1453,7 @@ def test_the_event_monitor_says_why_a_container_stopped_and_when_it_is_unhealthy
 	core, _ = _load()
 	monitor = core.DockerEventMonitor(core.host_registry.local_host_id())
 	announced = []
-	monitor._announce = lambda message, detail=None: announced.append((message, detail))
+	monitor._announce = lambda message, detail=None, **kw: announced.append((message, detail))
 	reader = threading.Thread(target=monitor.detectar_eventos_contenedores, daemon=True)
 	try:
 		reader.start()
@@ -1474,7 +1480,7 @@ def test_the_event_monitor_says_why_a_container_stopped_and_when_it_is_unhealthy
 		said = {}
 		for message, detail in announced:
 			for name in ("finishes", "fails", "oom", "stopped", "sick"):
-				if f"<b>{PREFIX}{name}</b>" in message:
+				if f" {PREFIX}{name} " in _words(message):
 					said.setdefault(name, []).append((message, detail))
 		name = lambda n: PREFIX + n
 		assert (core.get_text("container_finished", name("finishes")), None) in said["finishes"], said
@@ -1515,7 +1521,7 @@ def test_a_version_label_left_on_the_container_by_4x_is_neither_read_nor_kept():
 		publish("2", 'LABEL org.opencontainers.image.version="d860cc34-ls92"')
 		core.update_container(_ref(core, container), container.name)
 		# Long enough to go one under the other.
-		assert sent[-1].endswith("<code>d860cc34-ls91</code>\n    ↓\n   <b><code>d860cc34-ls92</code></b>"), sent[-1]
+		assert sent[-1].endswith("<td>d860cc34-ls91<br>↓<br><b>d860cc34-ls92</b></td></tr>\n</table>"), sent[-1]
 		labels = fetch("duck").attrs["Config"]["Labels"]
 		assert labels.get("org.opencontainers.image.version") == "d860cc34-ls92", "la etiqueta vieja sigue pegada"
 	finally:
@@ -1569,17 +1575,18 @@ volumes:
 		assert not can_start
 		# What it does with a new version is on its button now, not in the text.
 		assert (gathered["update_mode"], gathered["update_mode_label"]) == ("auto", core.LABEL_AUTO_UPDATE), gathered
-		for expected in ("💚", "<code>1.4.2</code>", f"({core.get_text('info_limit')}: 2 CPU)",
-							"/ 256.0 MiB", "25201 → 32400/tcp", f"<code>{PREFIX}cfg</code> → <code>/config</code>",
-							"<code>tmpfs</code> → <code>/transcode</code>", "<code>db</code>", "<code>overseerr</code>"):
+		for expected in ("💚", "<td>1.4.2</td>", f"({core.get_text('info_limit')}: 2 CPU)",
+							"/ 256.0 MiB", "25201 → 32400/tcp", f"<td><code>{PREFIX}cfg</code></td><td><code>/config</code></td>",
+							"<td><code>tmpfs</code></td><td><code>/transcode</code></td>", f"{core.get_text('info_depends_on')}: db",
+							f"{core.get_text('info_dependents')}: overseerr"):
 			assert expected in plex, (expected, plex)
 		qb, _, can_start, _ = owner.get_info(fetch("qb").id, PREFIX + "qb")
 		assert can_start
 		for expected in (core.get_text("info_oom"), "137 (SIGKILL)", f"<code>{PREFIX}vpn</code>",
-							core.get_text("info_privileged"), "RAM 32.0 MiB"):
+							core.get_text("info_privileged"), f"<td>RAM</td><td>{core.get_text('info_limit')}: 32.0 MiB</td>"):
 			assert expected in qb, (expected, qb)
 		vpn_info, _, _, _ = owner.get_info(vpn.id, vpn.name)
-		assert f"{core.get_text('info_network_shared_by')}: <code>{PREFIX}qb</code>" in vpn_info, vpn_info
+		assert f"{core.get_text('info_network_shared_by')}: {PREFIX}qb" in vpn_info, vpn_info
 	finally:
 		cleanup()
 
@@ -1685,6 +1692,64 @@ def test_unraid_is_told_through_a_helper_that_never_starts():
 		cleanup()
 
 
+def test_a_restart_from_the_bot_is_told_once_with_the_real_events():
+	"""
+	The monitor on the daemon's event stream while the bot restarts one
+	container, another fails to come back, and a third is restarted by
+	somebody else, which is still a stop and a start.
+	"""
+	_setup()
+	core, _ = _load()
+	host = core.host_registry.local_host_id()
+	monitor = core.DockerEventMonitor(host)
+	told = []
+	original = core.send_message, core.send_message_to_notification_channel
+	core.send_message = core.send_message_to_notification_channel = lambda chat_id=None, message=None, **kw: told.append(message)
+	reader = threading.Thread(target=monitor.detectar_eventos_contenedores, daemon=True)
+	on_the_host = lambda command: client.containers.run(BASE, command, remove=True, volumes={"/tmp": {"bind": "/host", "mode": "rw"}})
+	folder = f"{PREFIX}goes-away"
+	forever = ["sh", "-c", "trap 'exit 0' TERM; sleep 300 & wait"]
+	try:
+		on_the_host(["mkdir", "-p", f"/host/{folder}"])
+		fine, others = (client.containers.run(BASE, forever, name=PREFIX + name, detach=True, labels=LABEL) for name in ("fine", "others"))
+		broken = client.containers.run(BASE, forever, name=f"{PREFIX}broken", detach=True, labels=LABEL,
+										mounts=[docker.types.Mount("/data", f"/tmp/{folder}", type="bind")])
+		on_the_host(["rmdir", f"/host/{folder}"])
+		reader.start()
+		deadline = time.time() + 10
+		while not monitor.listening and time.time() < deadline:
+			time.sleep(0.1)
+		manager = core.manager(host)
+		assert manager.restart_container(fine.short_id, fine.name) is None
+		assert manager.restart_container(broken.short_id, broken.name).startswith(core.get_text("error_restarting_container", broken.name))
+		others.restart(timeout=5)
+		time.sleep(2)
+		said = lambda container: [message for message in told if f" {container.name} " in _words(message)]
+		assert said(fine) == [core.get_text("restarted_container", fine.name)], told
+		assert said(broken) == [core.get_text("stopped_container", broken.name)], told
+		assert said(others) == [core.get_text("stopped_container", others.name), core.get_text("started_container", others.name)], told
+	finally:
+		monitor.stop()
+		core.send_message, core.send_message_to_notification_channel = original
+		cleanup()
+
+
+def test_starting_a_paused_container_resumes_it():
+	"""Docker answers 409 to a start, and the container stayed paused with no way out from the bot."""
+	_setup()
+	core, sent = _load()
+	try:
+		container = client.containers.run(BASE, ["sleep", "300"], name=f"{PREFIX}paused", detach=True, labels=LABEL)
+		container.pause()
+		owner = core.manager(core.host_registry.local_host_id())
+		assert owner.start_container(container.short_id, container.name) is None
+		container.reload()
+		assert container.status == "running", container.status
+		assert sent == [core.get_text("resumed_container", container.name)], sent
+	finally:
+		cleanup()
+
+
 def test_the_monitor_hears_through_its_filter_what_it_reads():
 	"""
 	The event stream asks the daemon only for MONITORED_EVENTS. A filter that
@@ -1703,7 +1768,7 @@ def test_the_monitor_hears_through_its_filter_what_it_reads():
 	host_registry.reset()
 	monitor = core.DockerEventMonitor("h_local")
 	announced, received = [], []
-	monitor._announce = lambda message, detail=None: announced.append(message)
+	monitor._announce = lambda message, detail=None, **kw: announced.append(message)
 	handle = monitor._handle_event
 	monitor._handle_event = lambda event: received.append(event.get("Action", "")) or handle(event)
 	thread = threading.Thread(target=monitor.detectar_eventos_contenedores, daemon=True)
@@ -1748,6 +1813,54 @@ def test_the_monitor_hears_through_its_filter_what_it_reads():
 	assert core.get_text("container_unhealthy", problems.name) in announced, announced
 	assert not [m for m in announced if problems.name in m and m != core.get_text("container_unhealthy", problems.name)], announced
 	assert not [m for m in announced if quiet.name in m], announced
+
+
+def test_a_prune_deletes_what_it_said_it_would():
+	"""
+	There is no dry run to ask: what is unused is worked out, and it is only
+	worth saying if it is what Docker then deletes. On the versions the bot
+	meets, which do not agree: 28 lists as unused a network in use.
+
+	Only on a Docker that is thrown away, and says so: it prunes all of it, and
+	not just what these tests made.
+	"""
+	if os.environ.get("DCB_THROWAWAY_DOCKER") != "1":
+		print("     (sin DCB_THROWAWAY_DOCKER=1 no se limpia ningún Docker: no comprobado)")
+		return
+	_setup()
+	core, _sent = _load()
+	owner = core.manager(core.host_registry.local_host_id())
+	api, labels = client.api, LABEL
+	name = lambda what: f"{PREFIX}prune-{what}"
+	client.images.pull(BASE)
+	client.images.get(BASE).tag("dcbtest-prune", "sin-usar")
+	client.containers.run(BASE, ["sleep", "300"], name=name("viva"), detach=True, labels=labels)
+	client.containers.create(BASE, name=name("creada"), labels=labels)
+	paused = client.containers.run(BASE, ["sleep", "300"], name=name("pausada"), detach=True, labels=labels)
+	paused.pause()
+	for network in ("libre", "usada", "parada"):
+		client.networks.create(name(network), labels=labels)
+	client.networks.get(name("usada")).connect(name("viva"))
+	client.networks.get(name("parada")).connect(name("creada"))
+	client.volumes.create(name("con-nombre"), labels=labels)
+	client.containers.create(BASE, name=name("anonimo"), volumes=["/datos"], labels=labels).remove()
+	try:
+		names = lambda: {entry["Names"][0].lstrip("/") for entry in api.containers(all=True)}
+		networks = lambda: {network["Name"] for network in api.networks()}
+		volumes = lambda: {volume["Name"] for volume in (api.volumes() or {}).get("Volumes") or []}
+		images = lambda: {image["Id"] for image in api.images()}
+		for kind, there in (("volumes", volumes), ("networks", networks), ("images", images), ("containers", names)):
+			said, before = owner.prune_preview(kind), there()
+			assert said is not None, kind
+			message, _details, _cleaned = getattr(owner, f"prune_{kind}")()
+			gone = before - there()
+			assert len(gone) == said.count, (kind, said, gone, message)
+			if kind in ("networks", "containers"):
+				assert gone == set(said.names), (kind, said, gone)
+		assert name("con-nombre") in volumes() and name("usada") in networks() and {name("viva"), name("pausada")} <= names()
+		assert owner.prune_preview("builds") is not None
+	finally:
+		cleanup()
 
 
 def test_zz_the_registry_goes_when_the_tests_are_done():

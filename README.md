@@ -27,6 +27,7 @@
 <!-- /dockerhub:skip -->
 <!-- dockerhub:only
 📦 Código fuente, incidencias y documentación completa en [GitHub](https://github.com/dgongut/docker-controller-bot).
+La imagen la construye y la firma [GitHub Actions](https://github.com/dgongut/docker-controller-bot/actions/workflows/docker-image.yml) desde ese código.
 -->
 
 **NUEVO** Canal de novedades en [![](https://badgen.net/badge/icon/telegram?icon=telegram&label)](https://t.me/dockercontrollerbotnews)
@@ -73,6 +74,9 @@ docker compose up -d
 ```
 
 Abre Telegram, busca tu bot y envíale `/start`. Verás el menú principal con botones. Ya está: `/list` te muestra tus contenedores.
+
+> [!IMPORTANT]
+> Los mensajes llevan títulos, listas, tablas y los botones dentro, algo que Telegram añadió durante el verano de 2026: usa una app de Telegram actualizada. Una más antigua no los mostrará bien.
 
 > [!WARNING]
 > Es obligatorio mapear un volumen en `/app/config`: ahí se guardan los ajustes, las programaciones y la caché de actualizaciones. Sin ese volumen lo pierdes todo al recrear el contenedor.
@@ -138,11 +142,13 @@ volumes:
 - ✅ Ejecuta comandos dentro de contenedores
 - ✅ Visualiza puertos usados por contenedores, comprueba si un puerto concreto está libre y genera puertos aleatorios disponibles
 - ✅ Muestra información detallada de un contenedor o de un proyecto Compose completo
-- ✅ Programación de tareas con expresiones cron: run, stop, restart, exec, prune y mute
+- ✅ Programación de tareas eligiendo cuándo con botones, o con expresiones cron: run, stop, restart, exec, prune y mute
 - ✅ Varios hosts Docker desde un solo bot, por `ssh://`, `tcp://` o TLS: se añaden desde el propio chat, y con un único host todo se ve exactamente igual que siempre
 - ✅ Se identifica a sí mismo sin ayuda: no hay que decirle cómo se llama su contenedor para que sepa no pararse ni eliminarse
 - ✅ Ajustes editables desde el propio bot con `/settings`, sin tocar el docker-compose ni reiniciar
 - ✅ Menú principal por botones en `/start`, agrupado en categorías; los comandos escritos siguen funcionando igual
+- ✅ Mensajes con títulos, listas, tablas y detalles que se despliegan al tocar
+- ✅ Botones dentro del mensaje y con color: verde lo activado, rojo lo desactivado y lo que borra, azul lo que el bot te sugiere
 - ✅ Silencia las notificaciones de forma temporal, también desde un script con `dcb-mute`
 - ✅ Imagen multiarquitectura (amd64, arm64, armv7…) compatible con Raspberry Pi, NAS y servidores estándar
 - ✅ Soporte de idiomas (Spanish, English, Dutch, German, Russian, Galician, Italian, Catalan)
@@ -164,13 +170,13 @@ Casi todos funcionan de dos formas: escribe el comando solo (`/run`) y el bot te
 | `/exec` | Ejecuta un comando dentro de un contenedor |
 | `/logs` `/logfile` | Logs en mensaje o como fichero |
 | `/checkupdate` | Comprueba si un contenedor, o un proyecto Compose entero, tiene actualización |
-| `/updateall` | Actualiza todos los contenedores, de todos los hosts a la vez |
-| `/changetag` | Cambia el tag de la imagen (rollback o salto de versión) |
+| `/updateall` | Actualiza todos los contenedores, de todos los hosts a la vez. Si no hay nada pendiente te dice cuándo se comprobó y te deja comprobarlo en ese momento |
+| `/changetag` | Cambia el tag de la imagen (rollback o salto de versión). Primero salen los de la misma variante que el que usas |
 | `/compose` | Extrae el `docker-compose` de un contenedor o proyecto |
-| `/info` | Muestra información detallada de un contenedor o de un proyecto |
+| `/info` | Muestra información detallada de un contenedor o de un proyecto, con botones para iniciarlo, detenerlo, reiniciarlo y ver sus logs |
 | `/ports` | Lista puertos usados, comprueba uno concreto o genera uno libre |
-| `/prune` | Limpia contenedores, imágenes, redes, volúmenes o caché de build que no se usan |
-| `/mute <minutos>` | Silencia las notificaciones durante X minutos |
+| `/prune` | Limpia contenedores, imágenes, redes, volúmenes anónimos o caché de build que no se usan. Antes de confirmar te dice qué va a borrar |
+| `/mute <minutos>` | Silencia las notificaciones durante X minutos. Sin minutos, eliges cuánto con botones |
 | `/schedule` | Menú para crear, editar y borrar tareas programadas |
 | `/settings` | Ajustes del bot: idioma, columnas, comprobación de actualizaciones, canal de notificaciones y **hosts de Docker** |
 | `/version` `/donate` `/donors` | Versión actual / donar / lista de donantes |
@@ -187,9 +193,10 @@ En comandos como `/run`, `/stop`, `/restart`, `/delete`, `/info` o `/compose` ve
 <details>
 <summary>⏰ Automatizar tareas con <code>/schedule</code></summary>
 
-Desde `/schedule` puedes crear tareas que se ejecuten en cron.
+Desde `/schedule` puedes crear tareas que se ejecuten solas.
 
 - Acciones soportadas: `run`, `stop`, `restart`, `exec`, `prune` y `mute`.
+- El cuándo se elige con botones: cada hora, cada día, cada semana, cada mes o al arrancar el bot. También puedes escribir una hora (`8:30`).
 - Acepta expresiones cron estándar (`0 */4 * * *`) y atajos: `@yearly`, `@monthly`, `@weekly`, `@daily`, `@hourly` y `@reboot`.
 - Si tienes varios hosts, el bot te pregunta en cuál se ejecuta la tarea, y el host aparece en el resumen y en el listado. `mute` es la excepción: silencia las notificaciones del propio bot, así que no pertenece a ninguna máquina.
 - Las programaciones se persisten en `/app/config` (recuerda mapear ese volumen).
@@ -242,7 +249,7 @@ Todo lo demás se configura desde el propio bot y se guarda en `settings.json`, 
 |Cuándo comprobar| Cada cierto número de horas (acepta decimales, por defecto 4) o a horas fijas, una cosa o la otra. A horas fijas se añaden hasta 12, como una hora (`04:00`) o como un cron (`0 4 * * 1-5`), y el bot no comprueba al arrancar ni al reactivar las comprobaciones, solo a esas horas |
 |Contenedores parados| Si comprueba también las actualizaciones de los contenedores detenidos. Por defecto activado |
 |Por contenedor| Qué contenedores se actualizan solos y cuáles no se comprueban. También desde el `/info` de cada uno. Por defecto ninguno: avisa de todos |
-|Canal de notificaciones| Canal donde se publicarán exclusivamente los cambios de estado de los contenedores (arranque, parada, creación y actualizaciones automáticas). La gestión se sigue haciendo desde el chat privado con el bot o desde TELEGRAM_GROUP. El bot comprueba que puede publicar ahí antes de guardarlo |
+|Canal de notificaciones| Canal donde se publicarán exclusivamente los cambios de estado de los contenedores (arranque, parada, creación y actualizaciones automáticas). La gestión se sigue haciendo desde el chat privado con el bot o desde TELEGRAM_GROUP. Para elegirlo basta con reenviarle un mensaje del canal, o escribir su chatId. El bot comprueba que puede publicar ahí antes de guardarlo |
 |Hosts de Docker| Las máquinas que gestiona el bot. Se añaden, se prueban, se renombran, se les cambia la URL y se quitan desde aquí. Ver desplegable de hosts remotos |
 |Estadísticas anónimas| Una vez al día envía cifras anónimas de uso. Por defecto activado. Ver [Estadísticas anónimas](#-estadísticas-anónimas) |
 
@@ -361,7 +368,7 @@ El nombre es opcional; si no lo pones, el bot lo saca de la URL. Antes de guarda
 | `❌ No sé conectarme a...` | La URL no empieza por `ssh://`, `tcp://` o `unix://` |
 | `❌ ya está registrado` | Esa máquina ya está añadida; añadirla dos veces duplicaría sus contenedores |
 
-Después, pulsando el host en esa misma pantalla puedes **🔄 Probar de nuevo**, **✏️ Renombrar**, **🔗 Cambiar URL**, **⏸️ Pausar host** o **🗑️ Quitar host**. El 🟢, el 🔴 y el ⏸️ de la lista te dicen de un vistazo cuál responde y cuál está en pausa.
+Después, pulsando el host en esa misma pantalla puedes **🔄 Probar de nuevo**, **✏️ Renombrar**, **🔗 Cambiar URL**, **⏸️ Pausar host** o **🗑️ Quitar host**. El color del botón te dice de un vistazo cuál responde (verde) y cuál no (rojo), y el ⏸️ cuál está en pausa.
 
 **🔗 Cambiar URL** es para cuando la máquina cambia de IP o quieres pasar de `tcp://` a `ssh://`. El host conserva sus ajustes por contenedor y sus programaciones, cosa que no pasa si lo quitas y lo vuelves a añadir. La URL nueva se prueba antes de guardarla, igual que al añadir un host. Si lleva al mismo Docker, se cambia sin más. Si lleva a otro Docker, o no se puede comprobar porque la URL de ahora ya no responde, el bot pregunta antes de cambiarla, porque lo guardado se aplicaría a los contenedores de esa máquina que se llamen igual. Si es otro Docker, su caché de actualizaciones se vacía, porque hablaba de otra máquina.
 
@@ -499,7 +506,7 @@ Por defecto, cuando hay una versión nueva el bot te avisa. Para cada contenedor
 
 Se elige desde el bot, de dos formas, y en las dos cada toque pasa al siguiente (avisar → actualizar solo → no comprobar):
 
-- En el `/info` de un contenedor, con el botón **🤖 - Versión nueva**.
+- En el `/info` de un contenedor, con el botón **🤖 Versión nueva**.
 - Para muchos a la vez, en `/settings` → Actualizaciones → **📦 Por contenedor**, con la lista de contenedores: 🔔 avisa · 🔄 se actualiza solo · 🚫 no se comprueba.
 
 Se guarda en `settings.json` por host y por nombre de contenedor, así que se conserva aunque el contenedor se recree o se actualice. Si lo borras con `/delete`, o borrando su proyecto, se olvida al momento. Si desaparece de cualquier otra forma (también con `/prune`), se olvida cuando lleva 30 días sin aparecer en un host que responde, y el bot te lo dice. Mientras un host no responde o está en pausa, lo suyo no se toca; al quitar un host, se va con él.
@@ -516,7 +523,11 @@ Por defecto el bot avisa de todo lo que le pasa a un contenedor: cuando arranca,
 - **⚠️ Solo problemas:** calla los arranques, las paradas que se piden (un `docker stop`, el bot, una tarea, un script de copia de seguridad) y los procesos que terminan bien, y sigue avisando de lo que falla: una caída con código distinto de 0, la falta de memoria, un healthcheck que falla y cuando vuelve a ir, y los bucles de reinicio.
 - **🔕 Ninguno:** no avisa de nada de ese contenedor.
 
-Se elige en el `/info` de un contenedor, con el botón **🤖 - Avisos**, o para muchos a la vez en `/settings` → **🔔 Avisos por contenedor**. Se guarda igual que lo de las actualizaciones, y también se puede poner en el compose con la label `DCB-Notifications=problems` o `DCB-Notifications=none`, que manda sobre lo elegido en el bot.
+Se elige en el `/info` de un contenedor, con el botón **🤖 Avisos**, o para muchos a la vez en `/settings` → **🔔 Avisos por contenedor**. Se guarda igual que lo de las actualizaciones, y también se puede poner en el compose con la label `DCB-Notifications=problems` o `DCB-Notifications=none`, que manda sobre lo elegido en el bot.
+
+De estos avisos solo suenan los problemas y cuando se recupera de uno. Los arranques y las paradas normales llegan sin sonido, igual que las respuestas a lo que pidas tú, salvo que algo falle.
+
+El aviso de un problema trae botones para ver los logs y para iniciar, reiniciar o detener el contenedor, según lo que haya pasado. No los lleva si los avisos van a un canal, porque ahí el bot no acepta órdenes.
 
 Lo que pidas tú desde el bot (arrancar, parar, reiniciar) te lo confirma igualmente. Y no gasta nada: el bot lo decide con la label que ya viene en cada evento de Docker y con los ajustes que tiene en memoria, sin preguntar nada más a Docker.
 
@@ -651,7 +662,7 @@ Si dos máquinas tienen un contenedor con el mismo nombre y escribes `/logs ngin
 </details>
 
 <details>
-<summary>🔌 Un host aparece en 🔴 rojo, ¿qué hago?</summary>
+<summary>🔌 Un host aparece en rojo, ¿qué hago?</summary>
 
 Entra en `/settings` → **🖥️ Hosts de Docker** y púlsalo: la pantalla del host te dice el motivo exacto del fallo, y tienes un **🔄 Probar de nuevo** para reintentar sin salir de ahí.
 
@@ -774,6 +785,20 @@ Internamente el bot lanza un contenedor auxiliar (`UPDATER-Docker-Controler-Bot`
 
 Si en su `/info` eliges **🔄 Actualizar solo** (o le añades la label `DCB-Auto-Update` en su `docker-compose.yml`), se actualizará solo en cuanto detecte una nueva versión.
 </details>
+
+<details>
+<summary>🔏 ¿Cómo sé que la imagen de Docker Hub es la de este código?</summary>
+
+La imagen no se construye en el ordenador de nadie: la construye GitHub Actions al publicar el tag de cada versión, con el código de ese tag y solo si pasan los tests. El registro de cada construcción es público, en [Actions](https://github.com/dgongut/docker-controller-bot/actions/workflows/docker-image.yml).
+
+Cada imagen lleva además una atestación firmada que dice qué workflow, de qué repositorio y desde qué commit la construyó. Puedes comprobarla con la [CLI de GitHub](https://cli.github.com/):
+
+```bash
+gh attestation verify oci://docker.io/dgongut/docker-controller-bot:latest --owner dgongut
+```
+
+Así se publican las versiones desde la 5.8.0; las anteriores se subieron a mano y no llevan atestación.
+</details>
 <!-- /dockerhub:skip -->
 
 <!-- dockerhub:skip -->
@@ -809,6 +834,7 @@ docker-controller-bot/
     │   ├── commands.py                # un `cmd_*` por comando
     │   ├── callbacks.py               # un `cb_*` por botón
     │   ├── callback_registry.py       # el decorador `@callback` y el parseo
+    │   ├── buttons.py                 # los botones, los títulos y las tablas dentro del mensaje
     │   ├── host_registry.py           # los hosts Docker y su caché de clientes
     │   ├── store.py                   # settings.json, estado y cachés
     │   ├── migration.py               # migraciones de arranque (4.x → 5.0)

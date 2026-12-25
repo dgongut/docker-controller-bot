@@ -58,7 +58,7 @@ def test_a_placeholder_with_no_value_is_left_as_it_is():
 	root = harness.temp_storage()[1]
 	try:
 		text = i18n.get_text("executed_command", "web")
-		assert "<b>web</b>" in text and "$2" in text and "$3" in text, text
+		assert "web" in text and "$2" in text and "$3" in text, text
 	finally:
 		shutil.rmtree(root, ignore_errors=True)
 

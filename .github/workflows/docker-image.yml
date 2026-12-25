@@ -1,0 +1,181 @@
+name: Docker image
+
+# Builds the image of a release and pushes it to Docker Hub when its tag is
+# pushed. It is built here and not on a developer's machine so that anyone can
+# check that what is on Docker Hub is what the tag has: the build is in the
+# public log of this run, and the image carries a signed attestation saying
+# which workflow, of which repository, built it from which commit.
+#
+#   gh attestation verify oci://docker.io/dgongut/docker-controller-bot:<version> --owner dgongut
+#
+# Nothing is published unless the tests of ci.yml pass on that same tag.
+#
+# The Dockerfile takes the source from the zip GitHub serves for the tag, so
+# the tag has to exist: the build only runs for one. Run by hand, it does one
+# of two things:
+#   - with "latest" empty, it builds again the tag picked in "Use workflow
+#     from" (after a failed run, for example). Only tags that have this file,
+#     which are the ones from v5.8.0 on;
+#   - with a version in "latest", it builds nothing: it points latest at that
+#     version, which has to be on Docker Hub already. That is the way back
+#     when a version turns out wrong, and it works with any version, the ones
+#     from before this workflow too. Run it from main.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: "Only move latest: the version on Docker Hub it should point at (5.7.1). Empty builds the tag picked above"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One at a time: two tags pushed together would race for latest
+concurrency:
+  group: docker-image
+
+env:
+  IMAGE: dgongut/docker-controller-bot
+
+jobs:
+  tests:
+    if: github.ref_type == 'tag' && !inputs.latest
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: tests
+    runs-on: ubuntu-24.04
+    # Three of the five platforms are slow to emulate
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # The three the attestation needs: a token to sign with, and where it is kept
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # An image that says one version and holds another is worse than none:
+      # the tag, the VERSION of the bot and the one the Dockerfile downloads
+      # have to be the same before anything is built
+      - name: The tag is the version of the code
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          code="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' src/core.py)"
+          dockerfile="$(sed -n 's/^ARG VERSION=\(.*\)$/\1/p' Dockerfile)"
+          if [ "${tag}" != "${code}" ] || [ "${tag}" != "${dockerfile}" ]; then
+            echo "::error::the tag ${GITHUB_REF_NAME} does not match VERSION in src/core.py (${code}) and in the Dockerfile (${dockerfile})"
+            exit 1
+          fi
+          echo "version=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+
+      # A release goes out as itself and as latest, unless there is a newer
+      # one: building an old tag again must not take everyone back to it. The
+      # release candidates of a version share one tag, 5.0.0_RC, and never
+      # touch latest
+      - name: What to call it
+        id: tags
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            tags="${IMAGE}:${VERSION}"
+            newest="$(git ls-remote --tags --refs "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" 'v*' \
+              | sed -n 's|.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -n 1)"
+            if [ "${newest}" = "${VERSION}" ]; then
+              tags="${tags},${IMAGE}:latest"
+            else
+              echo "::notice::latest stays where it is: ${newest} is newer than ${VERSION}"
+            fi
+          elif printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+_RC[0-9]*[a-z]?$'; then
+            tags="${IMAGE}:${VERSION%%_RC*}_RC"
+          else
+            echo "::error::'${VERSION}' is neither a version like 5.8.0 nor a release candidate like 5.8.0_RC1"
+            exit 1
+          fi
+          echo "tags=${tags}" >> "${GITHUB_OUTPUT}"
+          echo "Published as ${tags}"
+
+      # The Dockerfile downloads the source instead of copying it. Compared
+      # here with the commit of the tag, file by file, and handed over by its
+      # hash, so what every platform unpacks is that and nothing else
+      - name: The zip of the tag is this commit
+        id: source
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/app.zip \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/archive/refs/tags/v${VERSION}.zip"
+          unzip -q /tmp/app.zip -d /tmp/source
+          diff -r --exclude=.git "/tmp/source/${GITHUB_REPOSITORY#*/}-${VERSION}" .
+          echo "sha256=$(sha256sum /tmp/app.zip | cut -d' ' -f1)" >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # All but amd64 are built by emulation
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/ppc64le,linux/s390x
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            APP_SHA256=${{ steps.source.outputs.sha256 }}
+            BUILD_DATE=${{ steps.version.outputs.date }}
+            VCS_REF=${{ github.sha }}
+
+      # Signed with a certificate issued for this run: it cannot be made
+      # anywhere else, which is what tells this image from one pushed by hand
+      - uses: actions/attest@v4
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  # latest moved to a version that is already there, without building: the
+  # same image, with the same digest and attestation it was published with
+  latest:
+    if: github.event_name == 'workflow_dispatch' && inputs.latest
+    runs-on: ubuntu-24.04
+    steps:
+      # Through the environment, never written into the script: what is typed
+      # in the form is not run as a command
+      - name: A version, and nothing else
+        env:
+          VERSION: ${{ inputs.latest }}
+        run: |
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::'${VERSION}' is not a version like 5.7.1"
+            exit 1
+          fi
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Fails, moving nothing, when that version is not on Docker Hub
+      - name: Point latest at it
+        env:
+          VERSION: ${{ inputs.latest }}
+        run: |
+          docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}:${VERSION}"
+          docker buildx imagetools inspect "${IMAGE}:latest"

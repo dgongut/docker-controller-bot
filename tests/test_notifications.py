@@ -70,7 +70,7 @@ def _monitor():
 	monitor = dcb.DockerEventMonitor("h_local")
 	monitor._schedule = _Clock().schedule
 	announced = []
-	monitor._announce = lambda message, detail=None: announced.append(message)
+	monitor._announce = lambda message, detail=None, **kw: announced.append(message)
 	original = dcb.host_registry.client
 	dcb.host_registry.client = lambda host_id: client
 	return monitor, announced, client, lambda: setattr(dcb.host_registry, "client", original)

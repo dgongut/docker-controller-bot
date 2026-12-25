@@ -41,6 +41,14 @@ def updates_in_progress():
 DEFAULT_STOP_SECONDS = 10
 
 
+def stop_grace(container):
+	"""The seconds a container asked to be given to stop, or what Docker gives one that did not."""
+	grace = ((container.attrs or {}).get("Config") or {}).get("StopTimeout")
+	if not isinstance(grace, int) or isinstance(grace, bool) or grace < 0:
+		return DEFAULT_STOP_SECONDS
+	return grace
+
+
 def stop_container(container):
 	"""
 	Stops a container giving it the grace period it asked for.
@@ -52,10 +60,7 @@ def stop_container(container):
 	halfway through stopping, and the update gave up on it. With `t` the SDK
 	adds the wait to the request timeout itself.
 	"""
-	grace = ((container.attrs or {}).get("Config") or {}).get("StopTimeout")
-	if not isinstance(grace, int) or isinstance(grace, bool) or grace < 0:
-		grace = DEFAULT_STOP_SECONDS
-	container.stop(timeout=grace)
+	container.stop(timeout=stop_grace(container))
 
 
 def _get_list(data, key, default=None):

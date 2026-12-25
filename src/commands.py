@@ -19,11 +19,11 @@ from core import (
 	send_prune_menu,
 	send_picker, manager_for, ref_id,
 	register_command,
-	VERSION, ask_command, ask_text_input,
-	change_tag_container,
+	VERSION, ask_command, ask_mute,
+	change_tag_container, command_title,
 	compose, confirm_delete, create_simple_keyboard,
-	delete_message_later, display_all_hosts, send_split_message,
-	info, log_file, logs,
+	display_all_hosts, send_split_message,
+	info, log_file, logs, say_all_updated,
 	mute, print_donors, restart,
 	run,
 	send_message, send_settings_menu,
@@ -120,7 +120,7 @@ def cmd_updateall(user_id=None, chat_id=None, container_id=None, container_name=
 	# the container actually lives.
 	containersToUpdate = pending_updates()  # list of [reference, name] pairs
 	if not containersToUpdate:
-		send_message(message=get_text("already_updated_all"))
+		say_all_updated()
 		return
 
 	send_update_list(containersToUpdate)
@@ -135,12 +135,10 @@ def cmd_prune(user_id=None, chat_id=None, container_id=None, container_name=None
 	send_prune_menu()
 
 def cmd_version(user_id=None, chat_id=None, container_id=None, container_name=None, argument=None):
-	# Self-destructing, but on a timer rather than by sleeping here: waiting in
-	# line parks one of telebot's workers for the whole life of the message.
-	delete_message_later(send_message(message=get_text("version", VERSION)), 15)
+	send_message(message=get_text("version", VERSION), reply_markup=create_simple_keyboard("button_close"))
 
 def cmd_donate(user_id=None, chat_id=None, container_id=None, container_name=None, argument=None):
-	delete_message_later(send_message(message=get_text("donate")), 45)
+	send_message(message=f'{command_title("donate")}\n{get_text("donate")}', reply_markup=create_simple_keyboard("button_close"))
 
 def cmd_donors(user_id=None, chat_id=None, container_id=None, container_name=None, argument=None):
 	print_donors()
@@ -156,17 +154,17 @@ def cmd_mute(user_id=None, chat_id=None, container_id=None, container_name=None,
 	way to carry one, so it asks rather than erroring out.
 	"""
 	if argument is None:
-		ask_text_input(user_id, "mute_minutes", "mute_ask_minutes", back_to=None)
+		ask_mute(user_id)
 		return
 	try:
 		minutes = int(argument)
 	except (TypeError, ValueError):
-		send_message(message=get_text("error_use_mute_command"))
-		return
+		minutes = -1
 	# Fuera de rango se dice, no se acota en silencio: quien teclea un número
-	# de veinte cifras se ha equivocado, y merece saberlo.
+	# de veinte cifras se ha equivocado, y merece saberlo. Y se vuelve a
+	# preguntar, en vez de dejarle un error y empezar de nuevo.
 	if minutes < 0 or minutes > MUTE_MAX_MINUTES:
-		send_message(message=get_text("error_use_mute_command"))
+		ask_mute(user_id, get_text("error_use_mute_command", MUTE_MAX_MINUTES))
 		return
 	mute(minutes, asked=True)
 

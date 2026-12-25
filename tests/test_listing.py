@@ -753,12 +753,12 @@ def test_a_failed_ssh_connection_is_told_with_what_ssh_said():
 		# The last line is the one that says it; what came before is context.
 		assert reason_after("echo 'No ED25519 host key is known for nas' >&2; echo 'Host key verification failed.' >&2; exit 255") == "Host key verification failed."
 		# Nothing said, or nothing wrong with ssh: the error as it came.
-		assert reason_after("exit 255") == "[Errno 32] Broken pipe"
-		assert reason_after("echo 'Warning: Permanently added nas' >&2; exit 0") == "[Errno 32] Broken pipe"
+		assert reason_after("exit 255") == "Broken pipe"
+		assert reason_after("echo 'Warning: Permanently added nas' >&2; exit 0") == "Broken pipe"
 		# Still running: ssh has not given up, so it is not what failed. Asked
 		# without the second it would otherwise give the process to end.
 		host_registry.SSH_COMPLAINT_WAIT_SECONDS = 0.05
-		assert reason_after("echo 'Warning: something' >&2; sleep 30") == "[Errno 32] Broken pipe"
+		assert reason_after("echo 'Warning: something' >&2; sleep 30") == "Broken pipe"
 
 		# Not an ssh client, or one the bot did not get to change.
 		assert host_registry.failure_reason(MagicMock(), ValueError("no")) == "no"

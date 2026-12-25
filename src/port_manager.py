@@ -106,7 +106,7 @@ class PortManager:
                     continue
         return ranges
     
-    def _get_bridge_network_ports(self, container) -> List[str]:
+    def _get_bridge_network_ports(self, container) -> List[Tuple[str, str]]:
         """
         Get port bindings from a container with bridge/default network
         
@@ -114,9 +114,10 @@ class PortManager:
             container: Docker container object
             
         Returns:
-            List of ports with protocol (e.g., ["8080/tcp", "5432/tcp"])
+            List of (port on the host, port inside with its protocol), as
+            [("8080", "80/tcp")]
         """
-        ports_with_proto = []
+        published = []
         
         port_bindings = container.attrs.get('HostConfig', {}).get('PortBindings', {})
         if port_bindings:
@@ -125,13 +126,12 @@ class PortManager:
                     for host_binding in host_bindings:
                         host_port = host_binding.get('HostPort', '')
                         if host_port:
-                            # Extract protocol from container_port (e.g., "80/tcp" -> "tcp")
-                            protocol = container_port.split('/')[-1] if '/' in container_port else 'tcp'
-                            ports_with_proto.append(f"{host_port}/{protocol}")
+                            inside = container_port if '/' in container_port else f"{container_port}/tcp"
+                            published.append((host_port, inside))
         
-        return ports_with_proto
+        return published
     
-    def get_container_ports(self, container) -> Tuple[List[str], bool]:
+    def get_container_ports(self, container) -> Tuple[List[Tuple[str, str]], bool]:
         """
         Get all ports used by a container
 
@@ -139,7 +139,7 @@ class PortManager:
             container: Docker container object
 
         Returns:
-            Tuple of (list of ports with protocol, is_host_network)
+            Tuple of (list of (port on the host, port inside), is_host_network)
         """
         network_mode = container.attrs.get('HostConfig', {}).get('NetworkMode', '')
 
@@ -175,7 +175,11 @@ class PortManager:
         # port nowhere else.
         containers = (manager or self.default_manager()).list_containers(inspect=True)
 
-        for container in containers:
+        # The ones that publish it first. One on the host's network sees every
+        # port of the machine as its own, and was named for what another
+        # container had published.
+        on_host = lambda container: ((container.attrs or {}).get('HostConfig') or {}).get('NetworkMode') == 'host'
+        for container in sorted(containers, key=on_host):
             try:
                 network_mode = container.attrs.get('HostConfig', {}).get('NetworkMode', '')
 

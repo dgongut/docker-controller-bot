@@ -581,6 +581,13 @@ def update_checked_at(host_id, container_name):
 		return checked if isinstance(checked, str) else None
 
 
+def last_update_check():
+	"""When any container was last checked for an update, or None."""
+	with _lock:
+		checked = [entry.get("checked") for entry in _updates_document()["entries"].values() if isinstance(entry, dict)]
+	return max((when for when in checked if isinstance(when, str)), default=None)
+
+
 def update_versions(host_id, container_name):
 	"""(running, available) as last recorded, or (None, None)."""
 	with _lock:

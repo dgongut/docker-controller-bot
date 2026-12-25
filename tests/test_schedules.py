@@ -75,9 +75,11 @@ class Chat:
 		self._ids = itertools.count(1000)
 
 	def __enter__(self):
+		# Its messages are numbered from the start in every test.
+		dcb._left_messages.clear()
 		self._original = {name: getattr(dcb, name) for name in self.PATCHED}
 		dcb.send_message = self._send
-		dcb.delete_message = lambda message_id, chat_id=None: self.deleted.append(message_id)
+		dcb.delete_message = lambda message_id, chat_id=None, left=None: self.deleted.append(message_id)
 		dcb.edit_message_reply_markup = self._edit
 		dcb.send_document = lambda **kw: self.documents.append(kw) or MagicMock()
 		dcb.send_message_to_notification_channel = lambda **kw: self.notices.append(kw.get("message"))
@@ -129,7 +131,7 @@ class Chat:
 
 	def labelled(self, label):
 		"""The data of the newest button whose text starts with `label`."""
-		return next(data for _text, data in self.buttons() if _text.startswith(label))
+		return next(data for _text, data in self.buttons() if label in (_text[:len(label)], _text.partition(" ")[2][:len(label)]))
 
 	def holding(self, data):
 		"""The newest message with a button carrying `data`."""
@@ -141,7 +143,7 @@ class Chat:
 		# the chat of its message, and that is where questions get bound to.
 		call = MagicMock(spec=telebot.types.CallbackQuery)
 		call.data, call.id, call.message, call.from_user = data, "q", MagicMock(), MagicMock()
-		call.message.id = message_id if message_id is not None else self.holding(data)
+		call.message.id = call.message.message_id = message_id if message_id is not None else self.holding(data)
 		call.message.chat.id, call.message.chat.type = ADMIN, "private"
 		call.message.date, call.message.edit_date = int(time.time()), None
 		call.from_user.id, call.from_user.username = user, "test"
@@ -483,8 +485,8 @@ def test_every_screen_draws_a_task_the_same_way_round():
 		for task, keys in ((prune, ("prune_type", "host", "show_output")),
 							(execute, ("container", "host", "command", "show_output"))):
 			schedules.send_task(task)
-			for where, screen in (("resumen", "\n".join(schedules.task_lines(task))), ("detalle", chat.last),
-									("lista", menu.split(f"{task['name']}</b>")[1])):
+			for where, screen in (("resumen", "\n".join(label for label, _ in schedules.task_rows(task))), ("detalle", chat.last),
+									("lista", menu.split(f"{task['name']}</h3>")[1])):
 				assert _labels_in_order(screen, keys), (where, screen)
 		assert text("schedule_prune_images") in menu, "el tipo de limpieza, en el idioma del usuario"
 	_clear()
@@ -511,7 +513,7 @@ def test_the_host_is_only_shown_where_it_says_something():
 	with Fleet(), Chat() as chat:
 		schedules.send_task(local)
 		schedules.send_task(mute)
-		assert "<b>🖥️ Host:</b> casa" in chat.texts()[0], chat.texts()[0]
+		assert "<td>🖥️ Host</td><td>casa</td>" in chat.texts()[0], chat.texts()[0]
 		assert text("schedule_label_host") not in chat.last, "un silencio no es de ninguna máquina"
 	_clear()
 
@@ -614,7 +616,7 @@ def test_a_prune_asks_its_host_only_where_there_is_a_choice():
 		with fleet, Chat() as chat:
 			_start(chat, action="prune")
 			chat.press("schedAnswer|images")
-			assert text("schedule_ask_show_output") in chat.last, chat.last
+			assert text("schedule_ask_show_output_prune") in chat.last, chat.last
 			chat.press("schedAnswer|yes")
 			chat.press("schedConfirm")
 		assert manager.all()[0]["host"] == "h_local"
@@ -703,10 +705,10 @@ def test_cancelling_forgets_the_question():
 
 def test_the_containers_offered_are_every_hosts_but_never_the_bot():
 	with Fleet(containers={"h_local": [dcb.CONTAINER_NAME, "nginx"], "h_nas": ["plex"]}), Chat() as chat:
-		assert sorted(schedules.containers()) == [["h_local", "nginx"], ["h_nas", "plex"]]
+		assert sorted(found[:2] for found in schedules.containers()) == [["h_local", "nginx"], ["h_nas", "plex"]]
 		_start(chat, action="restart")
 		labels = [label for label, data in chat.buttons() if data.startswith("schedAnswer|")]
-		assert sorted(labels) == ["nginx · casa", "plex · nas"], labels
+		assert sorted(label.partition(" ")[2] for label in labels) == ["nginx · casa", "plex · nas"], labels
 	with Fleet(hosts=[tb.HOST_FIXTURE[0]], containers={"h_local": []}), Chat() as chat:
 		_start(chat, action="restart")
 		assert chat.last == text("error_no_containers_available")
@@ -945,7 +947,7 @@ def test_a_prune_moves_host_on_its_own_and_a_container_task_never_does():
 	with Fleet(), Chat() as chat:
 		schedules.send_task(prune)
 		chat.press(f"schedField|{prune['id']}|host")
-		assert [d for d in chat.data()] == ["schedAnswer|h_local", "schedAnswer|h_nas", "schedCancel"], chat.data()
+		assert [d for d in chat.data()] == ["schedAnswer|h_local", "schedAnswer|h_nas", "schedBack", "schedCancel"], chat.data()
 		chat.press("schedAnswer|h_local")
 		moved = manager.get(prune["id"])
 		assert moved["host"] == "h_local" and moved["enabled"] is False, "movida, no activada: eso lo decide el usuario"
@@ -1063,7 +1065,7 @@ def test_the_lists_name_tasks_by_id_and_go_a_page_at_a_time():
 		chat.press("schedPickPage|edit|1")
 		assert f"schedOpen|{tasks[84]['id']}" in chat.data()
 		chat.press(f"schedOpen|{tasks[84]['id']}")
-		assert chat.last.startswith("<b>t084</b>"), chat.last
+		assert chat.last.startswith("<h2>⏰ t084</h2>"), chat.last
 	_clear()
 
 
@@ -1356,7 +1358,7 @@ def test_run_now_runs_it_as_its_cron_would_and_shows_how_it_went():
 		assert f"schedRun|{task['id']}" in chat.data()
 		chat.press(f"schedRun|{task['id']}")
 		assert recorder.actions() == [("restart", "h_local", "nginx", True)], recorder.actions()
-		assert f"<b>{text('schedule_label_last')}:</b>" in chat.last and "✅" in chat.last, chat.last
+		assert f"<td>{text('schedule_label_last')}</td>" in chat.last and "✅" in chat.last, chat.last
 		assert f"schedRun|{task['id']}" in chat.data(), "vuelve al detalle de la tarea"
 	assert manager.get(task["id"])["enabled"] is False, "probarla no la activa"
 	_clear()

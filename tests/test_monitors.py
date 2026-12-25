@@ -69,8 +69,7 @@ def test_an_event_notification_names_its_host_at_the_end():
 		assert len(sent) == 1, sent
 		message = sent[0]
 		assert "plex" in message and "nas" in message, message
-		assert message.startswith(i18n.get_text("stopped_container", "plex")), message
-		assert message.endswith(dcb.host_suffix("h_nas")), message
+		assert message == dcb.host_label("h_nas") + i18n.get_text("stopped_container", "plex"), message
 	finally:
 		dcb.send_message_to_notification_channel = original
 		dcb.host_registry.client = original_client
@@ -382,8 +381,8 @@ def test_the_monitor_sends_the_loop_messages_with_its_host():
 	try:
 		monitor = dcb.DockerEventMonitor("h_nas")
 		monitor.detectar_eventos_contenedores()
-		loop = dcb.get_text("restart_loop", "app") + dcb.host_suffix("h_nas")
-		assert sent.count(loop) == 1, sent
+		loop = dcb.get_text("restart_loop", "app") + "\n" + dcb.host_line("h_nas")
+		assert sum(message.startswith(loop) for message in sent) == 1, sent
 		assert len(sent) == 5, sent  # two stops, two starts, the loop
 	finally:
 		for timer in list(monitor.restart_loops._looping.values()):
@@ -442,7 +441,7 @@ def test_a_reconnection_asks_for_what_it_missed_and_skips_what_it_saw():
 	store.set("hosts", ONE_HOST)
 	monitor = dcb.DockerEventMonitor("h_local")
 	announced = []
-	monitor._announce = announced.append
+	monitor._announce = lambda message, **kw: announced.append(message)
 	now = int(time.time())
 	seen = {"Type": "container", "Action": "start", "timeNano": now * 10**9,
 			"Actor": {"Attributes": {"name": "plex"}}}
@@ -533,7 +532,7 @@ def test_the_monitor_hands_kills_to_the_tracker_and_announces_nothing():
 	store.set("hosts", ONE_HOST)
 	monitor = dcb.DockerEventMonitor("h_local")
 	announced = []
-	monitor._announce = announced.append
+	monitor._announce = lambda message, **kw: announced.append(message)
 	event = {"Type": "container", "Actor": {"Attributes": {"name": "app"}}}
 	for _ in range(5):
 		monitor._handle_event(dict(event, Action="kill"))
@@ -552,7 +551,7 @@ def test_live_events_slightly_out_of_order_are_all_reported():
 	store.set("hosts", ONE_HOST)
 	monitor = dcb.DockerEventMonitor("h_local")
 	announced = []
-	monitor._announce = announced.append
+	monitor._announce = lambda message, **kw: announced.append(message)
 	base = {"Type": "container", "Action": "start"}
 	for name, stamp in (("web", 1_000_000_002), ("db", 1_000_000_001), ("cache", 1_000_000_002)):
 		monitor._handle_event(dict(base, timeNano=stamp, Actor={"Attributes": {"name": name}}))
@@ -608,7 +607,7 @@ def _monitor_with_logs(logs="", health_output=""):
 	store.set("hosts", ONE_HOST)
 	monitor = dcb.DockerEventMonitor("h_local")
 	announced = []
-	monitor._announce = lambda message, detail=None: announced.append((message, detail))
+	monitor._announce = lambda message, detail=None, **kw: announced.append((message, detail))
 	monitor._last_logs = lambda container_id: dcb.log_excerpt(logs)
 	monitor._last_health_output = lambda container_id: dcb.log_excerpt(health_output)
 	return monitor, announced

@@ -381,8 +381,8 @@ def test_an_hour_is_picked_with_one_tap_and_taken_away_with_another():
 		dcb.toggle_update_hour("c", 1, 1, "4")
 		dcb.toggle_update_hour("c", 1, 1, "16")
 		assert dcb.update_check_times() == ["0 4 * * *", "0 16 * * *"]
-		labels = [button.text for row in dcb.build_settings_update_time_pick()[1].keyboard for button in row]
-		assert "✅ 04:00" in labels and "05:00" in labels, labels
+		styles = harness.keyboard_styles(dcb.build_settings_update_time_pick()[1])
+		assert styles["04:00"] == "success" and styles["05:00"] is None, styles
 
 		for bad in ("24", "-1", "hola", None):
 			dcb.toggle_update_hour("c", 1, 1, bad)
@@ -431,8 +431,8 @@ def test_a_cron_that_is_a_time_of_day_is_the_same_time_as_its_button():
 		assert dcb.apply_settings_text_value("check_update_time", "00 04 * * *") is not None
 		assert dcb.update_check_times() == ["0 4 * * *"]
 		assert dcb.apply_settings_text_value("check_update_time", "04:00") is None, "ya estaba"
-		labels = [button.text for row in dcb.build_settings_update_time_pick()[1].keyboard for button in row]
-		assert "✅ 04:00" in labels, labels
+		styles = harness.keyboard_styles(dcb.build_settings_update_time_pick()[1])
+		assert styles["04:00"] == "success", styles
 
 		# A file edited by hand is read the same way, with no time twice.
 		_use_times(["00 04 * * *", "0 4 * * *", "30 2 * * *"])
@@ -633,13 +633,13 @@ def test_the_choice_that_is_not_in_force_is_marked_too():
 	"""With a mark only on the one in force, the other read as something that also applied."""
 	def marks():
 		rows = [row[0] for row in dcb.build_settings_update_when()[1].keyboard]
-		by_callback = {button.callback_data: button.text[0] for button in rows}
+		by_callback = {button.callback_data: button.style for button in rows}
 		return by_callback["settingsUpdateEvery"], by_callback["settingsUpdateAtTimes"]
 	try:
 		_use_interval()
-		assert marks() == ("✅", "❌"), marks()
+		assert marks() == ("success", "danger"), marks()
 		_use_times(["0 4 * * *"])
-		assert marks() == ("❌", "✅"), marks()
+		assert marks() == ("danger", "success"), marks()
 	finally:
 		_use_interval()
 
@@ -708,15 +708,15 @@ def test_the_usual_intervals_are_buttons_and_any_other_is_typed():
 	try:
 		_use_interval()
 		text, markup = dcb.build_settings_update_interval_pick()
-		labels = harness.keyboard_labels(markup)
-		assert "✅ 4 h" in labels and "12 h" in labels, labels
+		styles = harness.keyboard_styles(markup)
+		assert styles["4 h"] == "success" and styles["12 h"] is None, styles
 		assert "settingsAskInterval" in harness.keyboard_callbacks(markup)
 
 		# Picking one is choosing the interval, from fixed times too.
 		_use_times(["0 4 * * *"])
 		dcb.set_update_interval(1, 1, "12")
 		assert dcb.update_interval_hours() == 12 and dcb.update_check_times() == []
-		assert "✅ 12 h" in harness.keyboard_labels(dcb.build_settings_update_interval_pick()[1])
+		assert harness.keyboard_styles(dcb.build_settings_update_interval_pick()[1])["12 h"] == "success"
 
 		for bad in ("5", "0", "x", ""):
 			dcb.set_update_interval(1, 1, bad)
@@ -724,7 +724,7 @@ def test_the_usual_intervals_are_buttons_and_any_other_is_typed():
 
 		# A typed one marks none of the buttons.
 		assert dcb.apply_settings_text_value("check_update_every_hours", "0.5") is not None
-		assert not [label for label in harness.keyboard_labels(dcb.build_settings_update_interval_pick()[1]) if label.startswith("✅")]
+		assert not any(harness.keyboard_styles(dcb.build_settings_update_interval_pick()[1]).values())
 	finally:
 		dcb.render_settings = original
 		undo(); _use_interval()
@@ -887,9 +887,8 @@ def test_an_unknown_setting_writes_nothing():
 
 def test_the_language_picker_marks_the_current_one():
 	store.set("bot.language", "ES")
-	labels = harness.keyboard_labels(dcb.build_language_keyboard())
-	assert "✅ Español" in labels
-	assert "English" in labels and "✅ English" not in labels
+	styles = harness.keyboard_styles(dcb.build_language_keyboard())
+	assert styles["Español"] == "success" and styles["English"] is None, styles
 	assert "settings" in harness.keyboard_callbacks(dcb.build_language_keyboard())
 
 
@@ -900,7 +899,7 @@ def test_the_first_run_picker_marks_nothing():
 	"""
 	keyboard = dcb.build_language_keyboard(with_back=False, mark_current=False)
 	labels = harness.keyboard_labels(keyboard)
-	assert "Español" in labels and "✅ Español" not in labels
+	assert "Español" in labels and not any(harness.keyboard_styles(keyboard).values())
 	assert len(labels) == len(dcb.SUPPORTED_LANGUAGES)
 	assert "settings" not in harness.keyboard_callbacks(keyboard)
 
@@ -922,15 +921,13 @@ def test_answering_the_mute_prompt_goes_through_the_registry():
 
 def test_mute_asks_for_its_argument_when_pressed_as_a_button():
 	asked = {}
-	# Patched on `commands`, not on `core`: the `from core import` binding is
-	# module-local, so replacing it on the core would not be seen here.
-	original = commands.ask_text_input
-	commands.ask_text_input = lambda user, field, prompt, back_to="main": asked.update(
+	original = dcb.ask_text_input
+	dcb.ask_text_input = lambda user, field, prompt, back_to="main", **kw: asked.update(
 		field=field, back=back_to)
 	try:
 		commands.cmd_mute(user_id=1)
 	finally:
-		commands.ask_text_input = original
+		dcb.ask_text_input = original
 	assert asked == {"field": "mute_minutes", "back": None}, asked
 
 
@@ -1016,7 +1013,7 @@ def test_no_locale_carries_keys_nobody_reads():
 # short as the code allows.
 DYNAMIC_TEXT_PREFIXES = (
 	"start_cat_", "start_cmd_", "schedule_prune_", "schedule_action_",
-	"schedule_label_", "schedule_edit_", "confirm_prune_",
+	"schedule_label_", "schedule_edit_", "confirm_prune_", "weekday_",
 )
 
 
@@ -1072,7 +1069,7 @@ def test_every_menu_label_exists():
 
 	for locale in ("es", "en"):
 		keys = i18n.load_locale(locale)
-		for key in ("start_title", "start_summary", "mute_ask_minutes"):
+		for key in ("start_title", "start_containers", "mute_ask_minutes"):
 			assert key in keys, f"{key} falta en {locale}"
 		for category in dcb.START_CATEGORY_COMMANDS:
 			assert f"start_cat_{category}" in keys, f"start_cat_{category} falta en {locale}"
@@ -1084,7 +1081,7 @@ def test_the_menu_survives_docker_being_unreachable():
 	original = dcb.DockerManager.list_containers
 	dcb.DockerManager.list_containers = lambda *a, **kw: (_ for _ in ()).throw(Exception("down"))
 	try:
-		assert dcb._start_summary() is None
+		assert dcb._start_summary() == dcb.get_text("starting_no_docker")
 		text, _ = dcb.build_start_menu()
 		assert "Docker Controller Bot" in text
 	finally:
@@ -1215,7 +1212,7 @@ def test_twelve_hosts_are_listed_in_several_messages():
 	"""
 	/list sent the whole fleet as one message, and past 4096 characters
 	Telegram refuses it: with a dozen hosts the command answered nothing at
-	all. Every piece has to fit, keep its <pre> balanced, and between them
+	all. Every piece has to fit, keep its lists balanced, and between them
 	carry every container; the close button goes on the last one only.
 	"""
 	hosts = [{"id": "h_local", "alias": "host0", "url": "unix:///var/run/docker.sock", "local": True}]
@@ -1231,18 +1228,18 @@ def test_twelve_hosts_are_listed_in_several_messages():
 		return MagicMock(message_id=900 + len(sent), chat=MagicMock(id=9))
 
 	dcb.send_message = send
-	dcb.delete_message = lambda message_id, chat_id=None: deleted.append(message_id)
+	dcb.delete_message = lambda message_id, chat_id=None, left=None: deleted.append(message_id)
 	try:
 		commands.cmd_list()
 		assert len(sent) > 1, sent
 		for message, _ in sent:
 			assert len(message) <= dcb.MESSAGE_SPLIT_BUDGET, len(message)
-			assert message.count("<pre>") == message.count("</pre>"), message
+			_assert_telegram_html(message, "trozo de /list")
 		assert [markup is not None for _, markup in sent] == [False] * (len(sent) - 1) + [True]
 		# Every piece after the first starts with a host's heading: a cut
 		# between the counts and the list left the heading on its own.
 		for message, _ in sent[1:]:
-			assert message.startswith("🖥️"), message[:80]
+			assert message.startswith("<h2>🖥️"), message[:80]
 		everything = "\n".join(message for message, _ in sent)
 		for host in hosts:
 			for n in range(25):
@@ -1740,69 +1737,6 @@ def test_a_picker_with_nothing_anywhere_says_so():
 		_restore_hosts()
 
 
-def test_a_self_destructing_message_does_not_park_a_worker():
-	"""
-	/version and /donate remove themselves after 15 and 45 seconds. Sleeping
-	through that in line holds one of telebot's workers for the whole time, and
-	/start now puts both of them one tap away.
-	"""
-	sent = MagicMock()
-	sent.message_id = 4242
-	sent.chat.id = -100777
-
-	deleted = []
-	# The real timer, kept to be cancelled: left running, it deleted message
-	# 4242 fifteen seconds later, in whichever test had delete_message stubbed.
-	timers = []
-	original = (commands.send_message, dcb.delete_message, commands.delete_message_later)
-	commands.send_message = lambda *a, **k: sent
-	dcb.delete_message = lambda message_id, chat_id=None: deleted.append((message_id, chat_id))
-	commands.delete_message_later = lambda message, seconds: timers.append(original[2](message, seconds))
-	try:
-		started = time.monotonic()
-		commands.cmd_version()
-		assert time.monotonic() - started < 1, "el comando no puede esperar a que caduque"
-		assert deleted == [], "y tampoco borrar de inmediato"
-		assert len(timers) == 1 and timers[0].interval == 15, timers
-
-		# The timer itself, run now rather than in fifteen seconds.
-		timer = dcb.delete_message_later(sent, 0)
-		timer.join(5)
-		assert deleted == [(4242, -100777)], deleted
-	finally:
-		for timer in timers:
-			timer.cancel()
-		commands.send_message, dcb.delete_message, commands.delete_message_later = original
-
-
-def test_a_deferred_delete_remembers_which_chat_it_was_for():
-	"""
-	The reply context is thread-local and a timer thread has none, so looking
-	the chat up when the timer fires would fall back to TELEGRAM_GROUP and
-	delete somebody else's message. It has to be captured up front.
-	"""
-	sent = MagicMock()
-	sent.message_id = 7
-	sent.chat.id = 12345          # un chat privado, no el grupo
-
-	deleted = []
-	original = dcb.delete_message
-	dcb.delete_message = lambda message_id, chat_id=None: deleted.append((message_id, chat_id))
-	try:
-		dcb.set_reply_context(12345)
-		timer = dcb.delete_message_later(sent, 0)
-		dcb.clear_reply_context()
-		timer.join(5)
-		assert deleted == [(7, 12345)], deleted
-	finally:
-		dcb.delete_message = original
-
-
-def test_deferring_a_message_that_was_never_sent_does_nothing():
-	"""send_message returns None on a failed send, and None has no chat."""
-	assert dcb.delete_message_later(None, 0) is None
-
-
 def _capture_send(call, *args, **kwargs):
 	"""Runs something that sends one message and returns the text it sent."""
 	captured = {}
@@ -1903,7 +1837,7 @@ def test_an_absurd_mute_does_not_silence_the_bot_for_good():
 	original = (commands.send_message, dcb.send_message, dcb.delete_message)
 	messages = []
 	commands.send_message = lambda message="", **kw: messages.append(message) or None
-	dcb.send_message = lambda message="", **kw: None
+	dcb.send_message = lambda message="", **kw: messages.append(message) or None
 	dcb.delete_message = lambda *a, **k: None
 	try:
 		for hostile in ("999999999999999999999", "-5", "abc", ""):
@@ -1925,32 +1859,24 @@ def test_an_absurd_mute_does_not_silence_the_bot_for_good():
 		dcb.unmute()
 
 
-def test_a_result_says_the_host_the_way_a_person_would():
+def test_the_host_is_always_on_the_line_under_the_first():
 	"""
-	The host used to come out in front of everything: "casa · nginx updated",
-	which is how a log line reads, not how somebody talks. What stays in the
-	chat is the result, so that is where the natural shape matters.
+	It came before some messages, after others and on the same line in others:
+	three places to look for the same thing.
 	"""
-	_with_hosts(HOST_FIXTURE, unreachable=())
+	keys = ("stopped_container", "stopping", "prune_nothing", "restarting_project", "confirm_prune_builds",
+			"error_starting_container", "restart_a_container", "exec_output_attached", "checking_project_updates")
 	try:
-		suffix = dcb.host_suffix("h_nas")
-		assert "nas" in suffix, suffix
-		# Ends with the host, not starts with it.
-		full = i18n.get_text("updated_container", "nginx") + suffix
-		assert full.endswith(suffix), full
-		assert not full.startswith("<b>nas"), full
-	finally:
-		_restore_hosts()
-
-
-def test_the_host_disappears_from_both_shapes_with_one_host():
-	"""The golden rule holds for the suffix exactly as for the prefix."""
-	_with_hosts([HOST_FIXTURE[0]], unreachable=())
-	try:
-		assert dcb.host_suffix("h_local") == ""
-		assert dcb.host_label("h_local") == ""
-		assert (i18n.get_text("updated_container", "nginx") + dcb.host_suffix("h_local")
-				== i18n.get_text("updated_container", "nginx"))
+		_with_hosts(HOST_FIXTURE, unreachable=())
+		for key in keys:
+			for shown in (dcb.buttons.plain_html, lambda text: dcb.buttons.rich_html(text).replace("</h2>", "\n").replace("</h3>", "\n").replace("<br>", "\n")):
+				lines = [line for line in re.sub(r"<[^>]+>", "", shown(dcb.host_label("h_nas") + i18n.get_text(key, "x", "y"))).split("\n") if line]
+				first = re.sub(r"<[^>]+>", "", i18n.get_text(key, "x", "y").split("\n")[0])
+				assert lines[:2] == [first, "🖥️ nas"] or lines[1].startswith("🖥️ nas"), (key, lines)
+				assert lines[0] == first, (key, lines)
+		# And nothing at all with one host, which is as it was before there were any.
+		_with_hosts([HOST_FIXTURE[0]], unreachable=())
+		assert dcb.host_label("h_local") == dcb.host_line("h_local") == ""
 	finally:
 		_restore_hosts()
 
@@ -1973,10 +1899,9 @@ def test_the_update_result_carries_its_host_and_the_failure_keeps_the_prefix():
 		text = dcb.update_result_text("h_nas", "plex", "1.0", "1.1")
 	finally:
 		_restore_hosts()
-	assert text == (i18n.get_text("updated_one") + "\n🖥️ <b>nas</b>\n🐳 <b>plex</b>"
-					"\n   <code>1.0</code> → <b><code>1.1</code></b>"), text
+	assert text == (i18n.get_text("updated_one") + "\n🖥️ <b>nas</b>\n<table>\n<tr><td>plex</td><td>1.0 → <b>1.1</b></td></tr>\n</table>"), text
 	single = dcb.update_result_text("h_local", "plex")
-	assert single == i18n.get_text("updated_one") + "\n🐳 <b>plex</b>", single
+	assert single == i18n.get_text("updated_one") + "\n" + _named("plex"), single
 
 
 def test_the_queue_gives_up_on_what_telegram_will_refuse_again():
@@ -2195,7 +2120,8 @@ def _press_every_button_through_the_dispatcher():
 			press = MagicMock()
 			press.data, press.id = data, "q1"
 			# In the admin's private chat: buttons are only taken where commands are.
-			press.message.id, press.message.chat.id, press.message.chat.type = 2, admin, "private"
+			press.message.id = press.message.message_id = 2
+			press.message.chat.id, press.message.chat.type = admin, "private"
 			press.message.date, press.message.edit_date = int(time.time()), None
 			press.from_user.id, press.from_user.username = admin, "test"
 			# The names saved as the menus save them, again for every press: a
@@ -2225,16 +2151,15 @@ def test_every_button_works_pressed_through_the_dispatcher():
 	nginx.id = "abc12abc12"
 	undo, restore = _quiet_bot(), _snapshot_settings()
 	originals = (dcb.find_container_id_on_host, dcb.DockerManager.list_containers,
-					dcb.DockerManager.container_named, dcb.delete_message_later)
+					dcb.DockerManager.container_named)
 	dcb.find_container_id_on_host = lambda host_id, name: "abc12"
 	dcb.DockerManager.list_containers = lambda self, comando="": [nginx]
 	dcb.DockerManager.container_named = lambda self, name: nginx
-	dcb.delete_message_later = lambda *a, **k: None
 	try:
 		ran, broken = _press_every_button_through_the_dispatcher()
 	finally:
 		(dcb.find_container_id_on_host, dcb.DockerManager.list_containers,
-			dcb.DockerManager.container_named, dcb.delete_message_later) = originals
+			dcb.DockerManager.container_named) = originals
 		undo(); restore()
 
 	assert not broken, "botones que revientan por el despachador:\n" + "\n".join(
@@ -2266,8 +2191,10 @@ def test_the_starting_message_reports_the_hosts_it_reached():
 		assert "casa" in message, message
 		assert "nas" in message, message
 		# The one that answered shows its count; the one that did not says so.
-		assert i18n.get_text("starting_host", "casa", 2) in message, message
-		assert i18n.get_text("starting_host_down", "nas") in message, message
+		assert f"<td><b>casa</b></td><td>{i18n.get_text('starting_host_up')}</td><td>{i18n.get_text('containers_count', 2)}</td>" in message, message
+		assert f"<td><b>nas</b></td><td>{i18n.get_text('starting_host_silent')}</td><td></td>" in message, message
+		assert "<th>" not in message, message
+		_assert_telegram_html(message, "arranque")
 		# And the setting that belongs here, with its interval.
 		assert i18n.get_text("starting_updates_on",
 								dcb._format_interval(store.get("bot.check_update_every_hours"))) in message
@@ -2334,7 +2261,8 @@ def test_a_dead_host_does_not_hold_the_starting_message():
 	import inspect
 
 	source = inspect.getsource(dcb.build_starting_message)
-	assert "status_snapshot" in source, source
+	assert "containers_by_host" in source, source
+	assert "hosts_with_containers(list_deadline_seconds=" in inspect.getsource(dcb.containers_by_host)
 	tree = ast.parse(source.replace("\ndef ", "\ndef ", 1).strip())
 	calls = [ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)]
 	assert "host_registry.hosts" in calls, calls
@@ -2683,10 +2611,6 @@ def test_every_command_runs_in_its_three_shapes():
 	"""
 	local = dcb.host_registry.local_host_id()
 	undo, restore = _quiet_bot(), _snapshot_settings()
-	# In commands too, which imported its own name for it: /version and /donate
-	# left real timers behind that deleted a message in a later test.
-	original_later = (dcb.delete_message_later, commands.delete_message_later)
-	dcb.delete_message_later = commands.delete_message_later = lambda *a, **k: None
 	try:
 		shapes = {
 			"sin argumentos": {},
@@ -2695,7 +2619,6 @@ def test_every_command_runs_in_its_three_shapes():
 		}
 		broken = {label: _press_every_command(**args) for label, args in shapes.items()}
 	finally:
-		dcb.delete_message_later, commands.delete_message_later = original_later
 		undo(); restore()
 	problems = [f"  {label}: {name}: {type(e).__name__}: {e}"
 				for label, items in broken.items() for name, e in items]
@@ -2798,7 +2721,7 @@ def test_a_mute_someone_asked_for_is_always_confirmed():
 	try:
 		commands.cmd_mute(argument="5")
 		commands.cmd_mute(argument="0")
-		assert sent == [i18n.get_text("muted", 5), i18n.get_text("unmuted")], sent
+		assert sent[0].startswith(i18n.get_text("muted", "\0").split("\0")[0]) and sent[1:] == [i18n.get_text("unmuted")], sent
 		sent.clear()
 		dcb.mute(5)
 		dcb.unmute()
@@ -2826,16 +2749,13 @@ def test_every_command_survives_the_host_being_down():
 
 	local = dcb.host_registry.local_host_id()
 	undo, restore = _quiet_bot(), _snapshot_settings()
-	original_later = (dcb.delete_message_later, commands.delete_message_later)
 	original_sdk = docker.DockerClient
-	dcb.delete_message_later = commands.delete_message_later = lambda *a, **k: None
 	docker.DockerClient = dead
 	dcb.host_registry.reset(); dcb.forget_managers()
 	try:
 		broken = _press_every_command(container_id=f"{local}:abc12", container_name="nginx")
 	finally:
 		docker.DockerClient = original_sdk
-		dcb.delete_message_later, commands.delete_message_later = original_later
 		undo(); restore()
 	assert not broken, "comandos que revientan con el host caído:\n" + "\n".join(
 		f"  {name}: {type(e).__name__}: {e}" for name, e in broken)
@@ -3244,8 +3164,8 @@ def test_confirming_a_selection_across_hosts_names_each_host():
 	dcb.send_message = lambda message="", **kw: sent.append(message)
 	try:
 		dcb.confirm_update_selected(1, 2)
-		assert dcb.host_suffix("h_local") in sent[0], sent
-		assert dcb.host_suffix("h_nas") in sent[0], sent
+		assert f"🖥️ <b>casa</b>\n{_named('nginx')}" in sent[0], sent
+		assert f"🖥️ <b>nas</b>\n{_named('nginx')}" in sent[0], sent
 	finally:
 		dcb.load_update_data, dcb.send_message = originals
 		_restore_hosts()
@@ -3295,20 +3215,6 @@ def test_every_picker_action_has_its_texts():
 			keys = i18n.load_locale(locale)
 			assert spec["prompt_key"] in keys, (action, spec["prompt_key"], locale)
 			assert spec["empty_key"] in keys, (action, spec["empty_key"], locale)
-
-
-def test_repainting_a_host_picker_reports_an_unreachable_host():
-	_with_hosts(HOST_FIXTURE)  # nas caído
-	captured = {}
-	original = dcb.edit_message_text
-	dcb.edit_message_text = lambda text, chat, message, **kw: captured.update(text=text)
-	try:
-		dcb.render_picker_for_host(1, 2, "Stop", "h_nas")
-		assert "nas" in captured.get("text", ""), captured
-		assert "🔴" in captured.get("text", ""), captured
-	finally:
-		dcb.edit_message_text = original
-		_restore_hosts()
 
 
 def test_an_unknown_picker_action_is_ignored():
@@ -3681,10 +3587,11 @@ def test_a_project_action_runs_on_the_project_host():
 		_restore_hosts()
 
 
-def test_a_project_action_removes_its_progress_line():
+def test_a_project_action_paints_its_result_on_its_progress_line():
 	"""
 	The "Stopping project…" line was left behind for good, so the chat kept a
-	promise of work under the message saying it was already done.
+	promise of work under the message saying it was already done. It becomes
+	that message.
 	"""
 	_with_hosts(HOST_FIXTURE, unreachable=())
 	project = types.SimpleNamespace(containers=[])
@@ -3692,19 +3599,23 @@ def test_a_project_action_removes_its_progress_line():
 	dcb.DockerManager.get_project_info = lambda self, name: project
 	original_send, original_delete = dcb.send_message, dcb.delete_message
 	sent, deleted = [], []
+	calls, add_message = _queue_recorder()
+	original_add = dcb.message_queue.add_message
+	dcb.message_queue.add_message = add_message
 	def fake_send(**kw):
 		sent.append(kw["message"])
-		return types.SimpleNamespace(message_id=len(sent))
+		return types.SimpleNamespace(message_id=len(sent), chat=types.SimpleNamespace(id=5))
 	dcb.send_message = fake_send
 	dcb.delete_message = lambda message_id, *a, **kw: deleted.append(message_id)
 	try:
 		for action in (dcb.stop_compose_project, dcb.run_compose_project, dcb.restart_compose_project,
 					   dcb.delete_compose_project):
-			sent.clear(); deleted.clear()
+			sent.clear(); deleted.clear(); calls.clear()
 			action("media", "h_nas")
-			assert deleted == [1], (action.__name__, sent, deleted)
-			assert len(sent) == 2, sent
+			assert not deleted and len(sent) == 1, (action.__name__, sent, deleted)
+			assert [(name, args[:2]) for name, args in calls] == [("_edit_message_text_direct", (5, 1))], calls
 	finally:
+		dcb.message_queue.add_message = original_add
 		dcb.DockerManager.get_project_info = original_info
 		dcb.send_message, dcb.delete_message = original_send, original_delete
 		_restore_hosts()
@@ -3880,8 +3791,14 @@ def _assert_telegram_html(text, where=""):
 	"""
 	from html.parser import HTMLParser
 
+	# As the blocks of a rich message, when it has any, and as a plain one,
+	# which is how it goes where those are refused.
+	if dcb.buttons.needs_rich(text):
+		harness.Rich(dcb.buttons.rich_html(text))
+	text = dcb.buttons.plain_html(text)
+
 	allowed = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a",
-				"tg-spoiler", "span", "blockquote"}
+				"tg-spoiler", "tg-time", "span", "blockquote"}
 	stack = []
 
 	class Checker(HTMLParser):
@@ -3935,11 +3852,11 @@ def test_the_more_info_link_points_somewhere_that_exists():
 
 
 def test_versions_read_old_to_new_and_escape_what_the_image_wrote():
-	assert formatting.format_versions("1.43.3", "1.43.4") == "<code>1.43.3</code> → <b><code>1.43.4</code></b>"
+	assert formatting.format_versions("1.43.3", "1.43.4") == "1.43.3 → <b>1.43.4</b>"
 	# A rebuild of the same version, or one side unknown: what is known.
-	assert formatting.format_versions("1.31.6", "1.31.6") == "<code>1.31.6</code>"
-	assert formatting.format_versions("5.0.0_RC7", None) == "<code>5.0.0_RC7</code>"
-	assert formatting.format_versions(None, None) == "" and dcb.version_lines(None, None) == ""
+	assert formatting.format_versions("1.31.6", "1.31.6") == "1.31.6"
+	assert formatting.format_versions("5.0.0_RC7", None) == "5.0.0_RC7"
+	assert formatting.format_versions(None, None) == "" and formatting.version_lines(None, None) == ""
 	assert "&lt;b&gt;" in formatting.format_versions("<b>", "2"), "una etiqueta es texto de la imagen"
 
 
@@ -3960,20 +3877,23 @@ def test_the_comparison_says_what_decides_an_update_in_a_few_lines():
 	ref = dcb.make_ref("h_local", "abcde")
 	t = i18n.get_text
 	short = dcb.comparison_message(ref, "plex", dict(_comparison("1.43.3", "1.43.4"), new_age_days=2, size_delta=-6900000))
-	assert short.endswith("\n\n⬆️ <code>1.43.3</code> → <b><code>1.43.4</code></b> · " + t("update_age_days", "2") + " · -6.6MiB"), short
+	assert short.endswith("</h2>\n" + formatting.table([
+		(t("update_version"), "1.43.3 → <b>1.43.4</b>"), (t("update_published"), t("update_age_days", "2")), (t("info_size"), "-6.6MiB")])), short
 	assert "aaa" not in short and "405MiB" not in short, "ni digest ni tamaños de cada imagen"
 
 	long = dcb.comparison_message(ref, "plex", dict(_comparison("1.43.4.10903-e5521bd8c-ls326", "1.43.4.10903-e5521bd8c-ls327"),
 														new_age_days=0))
-	assert ("⬆️ " + t("update_age_today") + "\n   <code>1.43.4.10903-e5521bd8c-ls326</code>"
-			"\n    ↓\n   <b><code>1.43.4.10903-e5521bd8c-ls327</code></b>") in long, long
+	assert ("<td>1.43.4.10903-e5521bd8c-ls326<br>↓<br><b>1.43.4.10903-e5521bd8c-ls327</b></td>") in long, long
 
 	# Without versions, `latest → latest` says nothing: only how old it is.
 	bare = dcb.comparison_message(ref, "plex", dict(_comparison(None, None), new_age_days=1))
-	assert bare.endswith("⬆️ " + t("update_age_yesterday")), bare
+	assert bare.endswith("</h2>\n" + formatting.table([(t("update_published"), t("update_age_yesterday"))])), bare
+	# Counted from the date of the image, when it is known.
+	dated = dcb.comparison_message(ref, "plex", dict(_comparison(None, None), new_age_days=1, new_created_at=1766620800.5))
+	assert '<tg-time unix="1766620800" format="r">' + t("update_age_yesterday") in dated, dated
 	# A tag change without versions names the tags.
 	tags = dcb.comparison_message(ref, "plex", dict(_comparison(None, None), new_tag="plex:beta"))
-	assert "<code>plex:latest</code> → <b><code>plex:beta</code></b>" in tags, tags
+	assert "plex:latest → <b>plex:beta</b>" in tags, tags
 
 	major = dcb.comparison_message(ref, "app", dict(_comparison("1.4.2", "2.0.0"), registry_url="https://hub.docker.com/r/a/b",
 												registry_name="Docker Hub", release_notes_url="https://github.com/a/b/releases/tag/2.0.0"))
@@ -4092,7 +4012,7 @@ def _info(**overrides):
 
 def test_info_leaves_out_what_it_has_nothing_to_say_about():
 	text = formatting.render_container_info(_info())
-	assert "📦 <b>plex</b>" in text and "🖥️" not in text, text
+	assert text.startswith("<h2>🟢 plex</h2>") and "🖥️" not in text, text
 	for absent in ("info_update_available", "info_storage", "info_resources"):
 		assert i18n.get_text(absent) not in text, (absent, text)
 	assert "Compose" not in text, text
@@ -4108,7 +4028,7 @@ def test_info_says_why_it_stopped_and_what_it_is_tied_to():
 		schedules=[("Reinicio <nocturno>", "0 4 * * *")], last_check_seconds=40 * 60, host="Trappist"))
 	assert i18n.get_text("info_oom") in text and "137 (SIGKILL)" in text, text
 	assert i18n.get_text("info_uses_network_of") + ": <code>gluetun</code>" in text, text
-	assert "RAM 512.0 MiB" in text and i18n.get_text("info_privileged") in text, text
+	assert f"<td>RAM</td><td>{i18n.get_text('info_limit')}: 512.0 MiB</td>" in text and i18n.get_text("info_privileged") in text, text
 	assert "&lt;qbit&gt;" in text and "&lt;nocturno&gt;" in text, "lo que escribió el usuario va escapado"
 	assert i18n.get_text("info_ago", i18n.get_text("info_minutes", 40)) in text, text
 	assert "🖥️ <b>Trappist</b>" in text, text
@@ -4118,18 +4038,18 @@ def test_info_says_why_it_stopped_and_what_it_is_tied_to():
 def test_info_cuts_long_lists_and_names_durations_in_the_singular_too():
 	text = formatting.render_container_info(_info(mounts=[(f"/v{i}", f"/m{i}", False) for i in range(12)],
 													since_seconds=86400 + 5))
-	assert text.count("→ <code>/m") == formatting.INFO_LIST_LIMIT, text
+	assert text.count("<td><code>/m") == formatting.INFO_LIST_LIMIT, text
 	assert i18n.get_text("info_more", 4) in text, text
 	assert i18n.get_text("info_day", 1) in text, text
 
 
 def test_long_versions_go_one_under_the_other_and_short_ones_stay_on_a_line():
 	"""linuxserver's versions side by side made a line no phone could show whole."""
-	assert dcb.version_lines("v3.2.3", "v3.2.4") == "\n   <code>v3.2.3</code> → <b><code>v3.2.4</code></b>"
-	assert dcb.version_lines("1.43.4.10903-e5521bd8c-ls326", "1.43.4.10903-e5521bd8c-ls327") == (
-		"\n   <code>1.43.4.10903-e5521bd8c-ls326</code>\n    ↓\n   <b><code>1.43.4.10903-e5521bd8c-ls327</code></b>")
+	assert formatting.version_lines("v3.2.3", "v3.2.4") == "\nv3.2.3 → <b>v3.2.4</b>"
+	assert formatting.version_lines("1.43.4.10903-e5521bd8c-ls326", "1.43.4.10903-e5521bd8c-ls327") == (
+		"\n1.43.4.10903-e5521bd8c-ls326\n↓\n<b>1.43.4.10903-e5521bd8c-ls327</b>")
 	# The same long version on both sides is one version, on one line.
-	assert dcb.version_lines("1.43.4.10903-e5521bd8c-ls326", "1.43.4.10903-e5521bd8c-ls326").count("\n") == 1
+	assert formatting.version_lines("1.43.4.10903-e5521bd8c-ls326", "1.43.4.10903-e5521bd8c-ls326").count("\n") == 1
 
 
 def test_a_list_of_updates_is_grouped_by_host_and_only_with_more_than_one():
@@ -4143,11 +4063,11 @@ def test_a_list_of_updates_is_grouped_by_host_and_only_with_more_than_one():
 			text = dcb.available_updates_text(pairs)
 		finally:
 			_restore_hosts()
-		body = text.split("\n\n", 1)[1]
-		assert body == ("🖥️ <b>casa</b>\n🐳 <b>plex</b>\n🐳 <b>nginx</b>\n\n"
-						"🖥️ <b>nas</b>\n🐳 <b>duckdns</b>"), body
-		single = dcb.available_updates_text(pairs[:2]).split("\n\n", 1)[1]
-		assert single == "🐳 <b>plex</b>\n🐳 <b>nginx</b>", single
+		body = text.split("\n", 1)[1]
+		assert body == (f"🖥️ <b>casa</b>\n{_named('plex', 'nginx')}\n\n"
+						f"🖥️ <b>nas</b>\n{_named('duckdns')}"), body
+		single = dcb.available_updates_text(pairs[:2]).split("\n", 1)[1]
+		assert single == _named("plex", "nginx"), single
 	finally:
 		dcb.store.update_versions = original
 
@@ -4173,7 +4093,7 @@ def test_the_update_list_says_what_each_one_goes_to_and_fits_in_a_message():
 	try:
 		text = dcb.available_updates_text(pairs[:2])
 		assert text.startswith(i18n.get_text("available_updates", 2)), text
-		assert "🐳 <b>servicio-0</b>\n   <code>1.0.0</code> → <b><code>1.0.1</code></b>" in text, text
+		assert "<tr><td>servicio-0</td><td>1.0.0 → <b>1.0.1</b></td></tr>" in text, text
 		long = dcb.available_updates_text(pairs)
 		assert len(long) < 4096, len(long)
 		assert long.rstrip().endswith(")") and "\n\n… (+" in long, long[-80:]
@@ -4400,7 +4320,7 @@ def test_the_start_header_counts_every_host():
 		summary = dcb._start_summary()
 		assert "3" in summary, summary
 		# How many machines those containers came from, so the totals can be read.
-		assert "<b>2</b>" in summary, summary
+		assert f"<td>{dcb.get_text('start_servers')}</td><td>2</td>" in summary, summary
 	finally:
 		dcb.DockerManager.list_containers = original
 		_restore_hosts()
@@ -4413,7 +4333,8 @@ def test_the_start_header_keeps_quiet_about_servers_when_there_is_only_one():
 	dcb.DockerManager.list_containers = lambda self, comando="": [_container("nginx", "running")]
 	try:
 		summary = dcb._start_summary()
-		assert summary == dcb.get_text("start_summary", 1, 1, 0), summary
+		assert summary == formatting.table([(dcb.get_text("start_containers"), 1), (dcb.get_text("start_running"), 1),
+											(dcb.get_text("start_stopped"), 0)]), summary
 	finally:
 		dcb.DockerManager.list_containers = original
 		_restore_hosts()
@@ -4437,7 +4358,7 @@ def test_the_start_header_admits_a_host_it_could_not_reach():
 		_restore_hosts()
 
 
-def test_the_start_header_says_nothing_when_no_host_answers():
+def test_the_start_header_says_so_when_no_host_answers():
 	"""
 	Zero containers would read as "everything is gone" rather than "I cannot
 	see anything".
@@ -4446,7 +4367,7 @@ def test_the_start_header_says_nothing_when_no_host_answers():
 	original = dcb.DockerManager.list_containers
 	dcb.DockerManager.list_containers = lambda self, comando="": (_ for _ in ()).throw(Exception("down"))
 	try:
-		assert dcb._start_summary() is None
+		assert dcb._start_summary() == dcb.get_text("starting_no_docker")
 	finally:
 		dcb.DockerManager.list_containers = original
 		_restore_hosts()
@@ -4471,7 +4392,8 @@ def test_a_prune_that_fails_says_so_instead_of_raising():
 	try:
 		for kind in ("containers", "images", "networks", "volumes"):
 			message, details, cleaned = getattr(owner, f"prune_{kind}")()
-			assert details is None and message == i18n.get_text(f"error_prune_{kind}"), kind
+			assert details is None and message.startswith(i18n.get_text(f"error_prune_{kind}")), kind
+			assert "already running" in message, message
 		owner.client.images.prune.side_effect = None
 		owner.client.images.prune.return_value = {"ImagesDeleted": None}
 		message, details, cleaned = owner.prune_images()
@@ -4484,8 +4406,7 @@ def test_a_prune_that_fails_says_so_instead_of_raising():
 		_restore_hosts()
 
 	# And the button sends the message, with no file to attach.
-	# While it runs, a message says so —the confirmation is already gone, the
-	# dispatcher removes it— and it goes once there is an answer.
+	# While it runs a message says so, and it becomes the answer.
 	sent, documents, steps = [], [], []
 	original = (dcb.manager, dcb.send_message, dcb.send_document, dcb.delete_message)
 	failing = MagicMock()
@@ -4499,7 +4420,7 @@ def test_a_prune_that_fails_says_so_instead_of_raising():
 
 	dcb.send_message = sending
 	dcb.send_document = lambda **kw: documents.append(kw)
-	dcb.delete_message = lambda message_id, chat_id=None: steps.append(("delete", message_id))
+	dcb.delete_message = lambda message_id, chat_id=None, left=None: steps.append(("delete", message_id))
 	try:
 		callbacks.cb_prune(callback_registry.Context(
 			call=MagicMock(id="q"), comando="prune", chatId=1, messageId=2, userId=1,
@@ -4509,15 +4430,24 @@ def test_a_prune_that_fails_says_so_instead_of_raising():
 		assert documents == [], documents
 		assert steps == [("send", 1), "prune", ("delete", 91), ("send", 2)], steps
 
-		# Through the dispatcher, which is what removes the confirmation: an
-		# edit of it, which is what this first tried, would land on nothing.
-		sent.clear(), steps.clear()
-		press = MagicMock()
-		press.data, press.id = "prune|pruneImages|h_local", "q2"
-		press.from_user.id = int(str(dcb.TELEGRAM_ADMIN).split(",")[0])
-		press.message.id, press.message.chat.id, press.message.chat.type = 2, press.from_user.id, "private"
-		dcb.button_controller(press)
-		assert steps[0] == ("delete", 2) and steps[1:] == [("send", 1), "prune", ("delete", 91), ("send", 2)], steps
+		# Through the dispatcher, all of it is painted on the confirmation:
+		# nothing deleted, and nothing sent. Unless it failed: that is sent,
+		# because an edit makes no sound.
+		dcb.send_message, dcb.delete_message = original[1], original[3]
+		for answer, details, done in (("nada que limpiar", "", ["_edit_message_text_direct"]),
+									  ("falló", None, ["_delete_message_direct", "_send_message_direct"])):
+			failing.prune_images.side_effect = lambda: (answer, details, False)
+			# The same button again, and not a double tap.
+			dcb._left_messages.clear()
+			calls, add_message = _queue_recorder()
+			original_add = dcb.message_queue.add_message
+			dcb.message_queue.add_message = add_message
+			try:
+				_press_as_admin("prune|pruneImages|h_local", 2)
+			finally:
+				dcb.message_queue.add_message = original_add
+			assert [name for name, _ in calls] == ["_edit_message_text_direct"] + done, calls
+			assert calls[0][1][1] == 2 and calls[0][1][2].endswith(working) and answer in calls[-1][1], calls
 	finally:
 		dcb.manager, dcb.send_message, dcb.send_document, dcb.delete_message = original
 
@@ -4772,10 +4702,9 @@ def test_the_host_list_shows_who_answers():
 	_with_hosts(HOST_FIXTURE)
 	try:
 		_, markup = dcb.build_settings_hosts()
-		labels = harness.keyboard_labels(markup)
-		assert any(l.startswith("🟢") and "casa" in l for l in labels), labels
-		assert any(l.startswith("🔴") and "nas" in l for l in labels), labels
-		assert any("Añadir" in l for l in labels), labels
+		styles = harness.keyboard_styles(markup)
+		assert styles["🖥️ casa"] == "success" and styles["🖥️ nas"] == "danger", styles
+		assert any("Añadir" in label for label in styles), styles
 	finally:
 		_restore_hosts()
 
@@ -5327,6 +5256,12 @@ def test_the_cron_examples_survive_in_every_language():
 	for locale in _locale_names():
 		text = i18n.load_locale(locale)["schedule_ask_cron"]
 		assert "'0 0 * * *'" in text, f"{locale}: el ejemplo de cron ha perdido sus asteriscos"
+		assert text.count("<tr><td><code>@") == 6, f"{locale}: faltan atajos"
+
+
+def _named(*names):
+	"""How a list of updates shows containers with no version to say."""
+	return formatting.bullets(f"<b>{name}</b>" for name in names) if len(names) > 1 else f"<b>{names[0]}</b>"
 
 
 def _batch_stubs(results, extended=False, own=(), current=()):
@@ -5359,7 +5294,7 @@ def _batch_stubs(results, extended=False, own=(), current=()):
 	dcb.perform_container_update = perform
 	dcb.send_message = send
 	dcb.edit_message_text = lambda text, chat_id, message_id, **kw: edited.append(text)
-	dcb.delete_message = lambda message_id, chat_id=None: deleted.append(message_id)
+	dcb.delete_message = lambda message_id, chat_id=None, left=None: deleted.append(message_id)
 	dcb.is_own_container = lambda host_id=None, container_id=None, container_name=None: container_name in own
 	previous = store.get("bot.extended_messages")
 	store.set("bot.extended_messages", extended)
@@ -5407,7 +5342,7 @@ def test_a_batch_where_everything_worked_says_nothing_failed():
 	calls, sent, edited, deleted, restore = _batch_stubs({})
 	try:
 		dcb.update_containers(_targets("nginx", "plex"))
-		assert sent[-1] == i18n.get_text("updated_batch", 2, 2) + "\n🐳 <b>nginx</b>\n🐳 <b>plex</b>", sent[-1]
+		assert sent[-1] == i18n.get_text("updated_batch", 2, 2) + "\n" + _named("nginx", "plex"), sent[-1]
 	finally:
 		restore()
 
@@ -5422,14 +5357,14 @@ def test_a_batch_accounts_for_what_was_up_to_date_or_gone():
 		dcb.update_containers(_targets("nginx", "plex"),
 			up_to_date=[("h_local", "sonarr")], missing=[("h_local", "radarr")])
 		assert [c[0] for c in calls] == ["nginx", "plex"], calls
-		assert sent[-1] == (i18n.get_text("updated_batch", 2, 4) + "\n🐳 <b>nginx</b>\n🐳 <b>plex</b>"
-			+ i18n.get_text("updated_batch_failed") + "\n🐳 <b>radarr</b>"
-			+ i18n.get_text("updated_batch_up_to_date") + "\n🐳 <b>sonarr</b>"), sent[-1]
+		assert sent[-1] == (i18n.get_text("updated_batch", 2, 4) + "\n" + _named("nginx", "plex")
+			+ i18n.get_text("updated_batch_failed") + "\n" + _named("radarr")
+			+ i18n.get_text("updated_batch_up_to_date") + "\n" + _named("sonarr")), sent[-1]
 
 		# Nothing left to update at all: no progress message, still a result.
 		sent.clear()
 		dcb.update_containers([], up_to_date=[("h_local", "sonarr")])
-		assert sent == [i18n.get_text("updated_one_up_to_date") + "\n🐳 <b>sonarr</b>"], sent
+		assert sent == [i18n.get_text("updated_one_up_to_date") + "\n" + _named("sonarr")], sent
 	finally:
 		restore()
 
@@ -5443,13 +5378,13 @@ def test_a_container_already_on_its_newest_image_is_not_updated_again():
 	try:
 		dcb.update_containers(_targets("nginx", "plex"))
 		assert [c[0] for c in calls] == ["nginx"], calls
-		assert sent[-1] == (i18n.get_text("updated_batch", 1, 2) + "\n🐳 <b>nginx</b>"
-			+ i18n.get_text("updated_batch_up_to_date") + "\n🐳 <b>plex</b>"), sent[-1]
+		assert sent[-1] == (i18n.get_text("updated_batch", 1, 2) + "\n" + _named("nginx")
+			+ i18n.get_text("updated_batch_up_to_date") + "\n" + _named("plex")), sent[-1]
 
 		# The same on its own, from the button of a single update.
 		sent.clear(); calls.clear()
 		dcb.update_container(*_targets("plex")[0])
-		assert calls == [] and sent == [i18n.get_text("updated_one_up_to_date") + "\n🐳 <b>plex</b>"], sent
+		assert calls == [] and sent == [i18n.get_text("updated_one_up_to_date") + "\n" + _named("plex")], sent
 
 		# A new tag is another image: what the old one runs says nothing.
 		sent.clear()
@@ -5512,7 +5447,7 @@ def test_the_bot_updates_itself_last_and_outside_the_summary():
 	try:
 		dcb.update_containers(_targets("docker-controller-bot", "nginx"))
 		assert calls == [("nginx", True, False), ("docker-controller-bot", False, True)], calls
-		assert sent[-1] == i18n.get_text("updated_one") + "\n🐳 <b>nginx</b>", sent
+		assert sent[-1] == i18n.get_text("updated_one") + "\n" + _named("nginx"), sent
 	finally:
 		restore()
 
@@ -5602,15 +5537,15 @@ def test_a_single_update_reads_like_a_batch_of_one():
 		ref, name = _targets("nginx")[0]
 		dcb.update_container(ref, name)
 		assert calls == [("nginx", True, False)], calls
-		assert sent[0].split("\n")[0] == i18n.get_text("updating_one"), sent
+		assert sent[0] == i18n.get_text("updating", "nginx"), sent
 		assert deleted == [1]
-		assert sent[-1] == i18n.get_text("updated_one") + "\n🐳 <b>nginx</b>", sent
+		assert sent[-1] == i18n.get_text("updated_one") + "\n" + _named("nginx"), sent
 	finally:
 		restore()
 	calls, sent, edited, deleted, restore = _batch_stubs({"nginx": False})
 	try:
 		dcb.update_container(ref, name)
-		assert sent[-1] == i18n.get_text("updated_one_failed") + "\n🐳 <b>nginx</b>", sent
+		assert sent[-1] == i18n.get_text("updated_one_failed") + "\n" + _named("nginx"), sent
 	finally:
 		restore()
 
@@ -5678,16 +5613,27 @@ def test_an_update_holds_its_events_only_while_it_runs():
 		dcb.HELD_EVENTS_GRACE_SECONDS = grace
 
 
-def test_the_batch_progress_puts_host_and_container_on_their_own_lines():
-	"""With one host the machine line is left out, as everywhere else."""
+def test_the_progress_of_a_batch_shows_each_container_and_how_far_it_got():
+	"""It said "Updating (2/3)" and one name: not what was done, nor what was left."""
+	targets = [(dcb.make_ref("h_local", "aaaaa"), "cache"), (dcb.make_ref("h_local", "bbbbb"), "db"),
+				(dcb.make_ref("h_nas", "ccccc"), "plex"), (dcb.make_ref("h_nas", "ddddd"), "vpn")]
 	_with_hosts(HOST_FIXTURE, unreachable=())
 	try:
-		lines = dcb._batch_progress_text(1, 13, "h_nas", "plex").split("\n")
-		assert lines == [i18n.get_text("updating_batch", 1, 13), "🖥️ <b>nas</b>", "🔄 <b>plex</b>"], lines
+		assert dcb._batch_progress_text(targets, [True, False]) == "\n".join((
+			i18n.get_text("updating_batch", 3, 4), "🖥️ <b>casa</b>", formatting.bullets(["✅ cache", "❌ db"]),
+			"🖥️ <b>nas</b>", formatting.bullets(["⏳ <b>plex</b>", "▫️ vpn"])))
+		alone = dcb._batch_progress_text(targets[2:3], [])
+		assert alone == dcb.host_label("h_nas") + i18n.get_text("updating", "plex"), alone
 	finally:
 		_restore_hosts()
-	lines = dcb._batch_progress_text(1, 13, "h_local", "plex").split("\n")
-	assert lines == [i18n.get_text("updating_batch", 1, 13), "🔄 <b>plex</b>"], lines
+	# With one host the machine is left out, as everywhere else. And of a long
+	# one, what surrounds the one being updated.
+	many = [(dcb.make_ref("h_local", f"{number:05d}"), f"c{number:03d}") for number in range(100)]
+	for done in (0, 1, 50, 99):
+		text = dcb._batch_progress_text(many, [True] * done)
+		assert f"⏳ <b>c{done:03d}</b>" in text and text.count("<li>") == dcb.PROGRESS_SHOWN and "🖥️" not in text, text
+		_assert_telegram_html(text, "progreso")
+	assert i18n.get_text("info_more", 80) in dcb._batch_progress_text(many, []), "los que quedan por enseñar"
 
 
 def test_a_selection_is_confirmed_and_updated_in_the_order_of_the_list():
@@ -5948,7 +5894,8 @@ def test_a_press_counts_the_button_and_never_its_arguments():
 			press = MagicMock()
 			press.data, press.id = "settingsHost|h_nas", "q1"
 			press.from_user.id = int(str(dcb.TELEGRAM_ADMIN).split(",")[0])
-			press.message.id, press.message.chat.id, press.message.chat.type = 2, press.from_user.id, "private"
+			press.message.id = press.message.message_id = 2
+			press.message.chat.id, press.message.chat.type = press.from_user.id, "private"
 			dcb.button_controller(press)
 		finally:
 			dcb.send_message, dcb.edit_message_text, dcb.delete_message = saved
@@ -6253,7 +6200,7 @@ def test_a_typed_question_asks_for_a_reply_where_loose_text_does_not_arrive():
 		dcb.set_reply_context(12345)
 		assert dcb.typed_prompt("settings_host_ask") == i18n.get_text("settings_host_ask")
 
-		# And the settings question goes out with it, Cancel button included.
+		# And the settings question goes out with it, and with a way back and out.
 		sent = []
 		original_send = (dcb.send_message, dcb.save_text_input_state)
 		dcb.send_message = lambda **kw: sent.append(kw) or MagicMock(message_id=7)
@@ -6264,7 +6211,7 @@ def test_a_typed_question_asks_for_a_reply_where_loose_text_does_not_arrive():
 		finally:
 			dcb.send_message, dcb.save_text_input_state = original_send
 		assert sent[0]["message"].endswith(hint), sent
-		assert harness.keyboard_callbacks(sent[0]["reply_markup"]) == ["cancelTextInput"]
+		assert harness.keyboard_callbacks(sent[0]["reply_markup"]) == ["cancelTextInput", "cerrar"]
 	finally:
 		dcb.clear_reply_context()
 		dcb._bot_identity, dcb.bot.get_chat_member = original[0], original[1]
@@ -6347,6 +6294,8 @@ def test_a_remote_host_that_stops_answering_is_announced_and_so_is_its_return():
 	dcb.is_muted = lambda: muted[0]
 	try:
 		availability = dcb.HostAvailability()
+		# Since when, which the app of whoever reads it turns into how long ago.
+		since = lambda at, minutes: formatting.time_ago(at, i18n.get_text("info_ago", i18n.get_text("info_minutes", minutes)))
 		down = {"h_nas": (False, "connection refused")}
 		up = {"h_nas": (True, "")}
 
@@ -6354,7 +6303,7 @@ def test_a_remote_host_that_stops_answering_is_announced_and_so_is_its_return():
 		availability.update(down, now=1090)
 		assert sent == [], "avisó antes de los dos minutos"
 		availability.update(down, now=1120)
-		assert sent == [i18n.get_text("host_down", "nas", i18n.get_text("info_minutes", 2), "connection refused")], sent
+		assert sent == [i18n.get_text("host_down", "nas", since(1000, 2), "connection refused")], sent
 		availability.update(down, now=1150)
 		assert len(sent) == 1, "lo repitió"
 
@@ -6375,7 +6324,7 @@ def test_a_remote_host_that_stops_answering_is_announced_and_so_is_its_return():
 		assert sent == [], sent
 		muted[0] = False
 		availability.update(down, now=30230)
-		assert sent == [i18n.get_text("host_down", "nas", i18n.get_text("info_minutes", 3), "connection refused")], sent
+		assert sent == [i18n.get_text("host_down", "nas", since(30000, 3), "connection refused")], sent
 		muted[0] = True
 		availability.update(up, now=30600)
 		assert len(sent) == 1, sent
@@ -6407,7 +6356,7 @@ def test_a_remote_host_that_stops_answering_is_announced_and_so_is_its_return():
 		assert str(silent) == "no answer in 5s"
 		availability.update({"h_nas": (False, silent)}, now=60000)
 		availability.update({"h_nas": (False, silent)}, now=60200)
-		assert sent == [i18n.get_text("host_down", "nas", i18n.get_text("info_minutes", 3),
+		assert sent == [i18n.get_text("host_down", "nas", since(60000, 3),
 										i18n.get_text("host_no_answer", 5))], sent
 	finally:
 		dcb.send_message_to_notification_channel, dcb.is_muted = original
@@ -6694,7 +6643,7 @@ def test_the_build_cache_is_one_more_thing_to_prune():
 
 		slow.api.prune_builds.side_effect = Exception("boom")
 		message, details, cleaned = owner.prune_builds()
-		assert details is None and message == i18n.get_text("error_prune_builds"), message
+		assert details is None and message.startswith(i18n.get_text("error_prune_builds")) and "boom" in message, message
 
 		callbacks = harness.keyboard_callbacks(dcb.prune_types_keyboard("h_local"))
 		assert "prune|confirmPruneBuilds|h_local" in callbacks, callbacks
@@ -6768,7 +6717,8 @@ def test_a_button_from_another_chat_does_nothing():
 		press = MagicMock()
 		press.data, press.id = "settingsHosts", "q1"
 		press.from_user.id = int(next(iter(dcb.ADMIN_IDS)))
-		press.message.id, press.message.chat.id, press.message.chat.type = 2, -100123, "supergroup"
+		press.message.id = press.message.message_id = 2
+		press.message.chat.id, press.message.chat.type = -100123, "supergroup"
 		dcb.button_controller(press)
 		assert ran == []
 	finally:
@@ -6871,7 +6821,7 @@ class _FollowedLogs:
 
 
 def _following(text):
-	return text.endswith(f"<i>{i18n.get_text('logs_following', dcb.LOGS_FOLLOW_EVERY)}</i>")
+	return text.endswith(f"<footer>{i18n.get_text('logs_following', dcb.LOGS_FOLLOW_EVERY)}</footer>")
 
 
 def _resting(text):
@@ -6887,7 +6837,7 @@ def test_logs_are_followed_for_a_while_and_then_rest():
 	with _FollowedLogs() as followed:
 		dcb.logs("h_local:abc12", "web")
 		text, buttons = followed.sent[0]
-		assert _following(text) and buttons == ["logsPause|h_local:abc12", "cerrar"], followed.sent
+		assert _following(text) and buttons == ["logsPause|h_local:abc12", "pickAgain|Logs", "cerrar"], followed.sent
 		time.sleep(0.12)
 		followed.log["web"] = "uno\ndos"
 		followed.settle()
@@ -6896,8 +6846,10 @@ def test_logs_are_followed_for_a_while_and_then_rest():
 		assert len(texts) <= 2, f"edita aunque el log no cambie: {texts}"
 		_chat, _message, last, buttons = followed.edits[-1]
 		assert _resting(last) and "dos" in last, last
-		assert dcb.datetime.now().strftime("%H:%M") in last
-		assert buttons == ["logsFollow|h_local:abc12", "cerrar"], buttons
+		# How long ago, which the app counts: the message is not touched again.
+		assert re.search(r'<tg-time unix="(\d+)" format="r">', last) and abs(
+			int(re.search(r'unix="(\d+)"', last)[1]) - time.time()) < 5, last
+		assert buttons == ["logsFollow|h_local:abc12", "pickAgain|Logs", "cerrar"], buttons
 
 
 def test_pausing_rests_at_once_and_resuming_follows_again():
@@ -7263,7 +7215,8 @@ def test_a_whole_project_is_checked_for_updates_and_answered_once():
 		# It counts the four it checks on the line already there, not the ignored one.
 		assert sent[0] == i18n.get_text("checking_project_updates", "media", "0/4"), sent
 		assert edits == [(i18n.get_text("checking_project_updates", "media", f"{done}/4"), 1) for done in (1, 2, 3)], edits
-		assert sent[1:] == [i18n.get_text("error_checking_project_updates", "worker")], sent
+		assert len(sent) == 2 and sent[1].startswith(i18n.get_text("error_checking_project_updates", "worker")), sent
+		assert "manifest unknown" in sent[1], sent
 		# The list says whose it is: in the chat it read like the fleet's.
 		assert headers == [i18n.get_text("available_updates_project", 2, "media")], headers
 		assert dcb.available_updates_text(lists[0], headers[0]).startswith(headers[0])
@@ -7370,7 +7323,7 @@ def test_checking_one_container_always_answers():
 		outcome["remote"] = types.SimpleNamespace(id="sha256:new")
 		owner.force_check_update("abc")
 		assert deleted == [1] and len(sent) == 2, sent
-		assert i18n.get_text("available_update", "web") in sent[1]["message"] and "1.1" in sent[1]["message"]
+		assert i18n.get_text("available_update") in sent[1]["message"] and "1.1" in sent[1]["message"]
 		assert any(data.startswith("confirmUpdate|") for data in harness.keyboard_callbacks(sent[1]["reply_markup"]))
 		assert status() is True and store.update_versions("h_local", "web") == ("1.0", "1.1")
 
@@ -7445,7 +7398,7 @@ def test_a_setting_is_refused_where_it_would_not_hold():
 		labelled = {dcb.LABEL_IGNORE_CHECK_UPDATES: ""}
 		assert dcb.set_update_mode("h_local", "proxy", labelled, "proxy:latest", "auto") == dcb.get_text(
 			"container_updates_by_label", dcb.LABEL_IGNORE_CHECK_UPDATES)
-		assert dcb.set_update_mode("h_gone", "plex", {}, "plex:latest", "auto") == dcb.get_text("error_can_not_do_that")
+		assert dcb.set_update_mode("h_gone", "plex", {}, "plex:latest", "auto") == dcb.get_text("error_invalid_selection")
 		# Unable to tell which container it is, the bot does not put what may
 		# be itself on the ordinary update path: that stops it halfway. A
 		# CONTAINER_NAME does not change that: it may well not match.
@@ -7491,14 +7444,14 @@ def test_tapping_in_info_goes_round_the_three_and_shows_it_in_place():
 	dcb.answer_callback_quietly = lambda call_id, text=None, show_alert=False: answered.append((text, show_alert))
 	tap = lambda: callbacks.cb_infoSetUpdates(callback_registry.Context(
 		call=MagicMock(id="q"), chatId=1, messageId=2, containerId=ref, containerName="plex",
-		value=harness.keyboard_callbacks(repainted[-1] if repainted else dcb.live_info_markup(ref))[0].split("|")[1]))
+		value=next(data for data in harness.keyboard_callbacks(repainted[-1] if repainted else dcb.live_info_markup(ref)) if data.startswith("infoSetUpdates")).split("|")[1]))
 	try:
 		seen = []
 		for _ in range(3):
 			tap()
 			seen.append(store.container_update_mode("h_local", "plex"))
 		assert seen == ["auto", "ignore", None], seen
-		assert harness.keyboard_callbacks(repainted[-1]) == [f"infoSetUpdates|a|{ref}", f"infoSetNotifications|p|{ref}", "infoBack", "cerrar"]
+		assert harness.keyboard_callbacks(repainted[-1])[-4:] == [f"infoSetUpdates|a|{ref}", f"infoSetNotifications|p|{ref}", "infoBack", "cerrar"]
 		assert answered[-1] == (None, False)
 		# The same button pressed twice before the repaint lands once.
 		callbacks.cb_infoSetUpdates(callback_registry.Context(
@@ -7932,10 +7885,9 @@ def test_the_first_check_is_remembered_once_it_has_written_something():
 
 def test_info_shows_the_last_check_only_while_the_container_is_checked():
 	checked = formatting.render_container_info(_info(last_check_seconds=600))
-	assert i18n.get_text("info_last_check") in checked and i18n.get_text("info_bot") in checked, checked
+	assert i18n.get_text("info_last_check") in checked, checked
 	ignored = formatting.render_container_info(_info(last_check_seconds=600, update_mode="ignore"))
-	# Nothing left under "Bot", so no heading for it either.
-	assert i18n.get_text("info_last_check") not in ignored and i18n.get_text("info_bot") not in ignored, ignored
+	assert i18n.get_text("info_last_check") not in ignored, ignored
 
 
 def test_telemetry_counts_what_was_chosen_in_the_bot_apart_from_the_labels():
@@ -8058,7 +8010,7 @@ def test_another_docker_is_changed_only_once_confirmed_and_checked_again():
 		first = 100
 		text, markup = sent[-1]
 		assert dcb.get_text("settings_host_url_other_daemon", dcb.host_alias("h_nas"), "tcp://a:2375") in text, text
-		assert harness.keyboard_callbacks(markup) == ["settingsHostUrlConfirm|h_nas", "settingsHostUrlCancel|h_nas"]
+		assert harness.keyboard_callbacks(markup) == ["settingsHostUrlConfirm|h_nas", "settingsHostUrlCancel|h_nas", "cerrar"]
 		assert store.get("hosts")[1]["url"] == "tcp://nas:2375", "lo ha cambiado sin confirmar"
 
 		# Asked again: the first question no longer confirms anything, and
@@ -8475,6 +8427,8 @@ def _press_with_the_name_not_cached(data, owner_for, named=None, message_id=9876
 	sent, what was deleted and which queries were answered; the alerts go
 	to `alerts`. The message was sent at `drawn_at`, by default just now.
 	"""
+	# The same message, pressed again and again in no time.
+	dcb._left_messages.clear()
 	admin = int(str(dcb.TELEGRAM_ADMIN).split(",")[0])
 	sent, deleted, answers = [], [], []
 	alerts = [] if alerts is None else alerts
@@ -8494,7 +8448,8 @@ def _press_with_the_name_not_cached(data, owner_for, named=None, message_id=9876
 	dcb.edit_message_reply_markup_sync = lambda *a, **kw: None
 	press = MagicMock()
 	press.data, press.id = data, "q1"
-	press.message.id, press.message.chat.id, press.message.chat.type = message_id, admin, "private"
+	press.message.id = press.message.message_id = message_id
+	press.message.chat.id, press.message.chat.type = admin, "private"
 	press.message.date, press.message.edit_date = drawn_at or int(time.time()), None
 	press.from_user.id, press.from_user.username = admin, "test"
 	try:
@@ -8752,6 +8707,9 @@ def _queue_recorder():
 	calls = []
 
 	def add_message(func, *args, **kwargs):
+		if func.__name__ == "_paint_over_direct":
+			# An edit like any other, from here.
+			func = dcb._edit_message_text_direct
 		calls.append((func.__name__, args))
 		if func.__name__ == "_send_message_direct":
 			return MagicMock(message_id=500 + len(calls))
@@ -8766,7 +8724,8 @@ def _press_as_admin(data, message_id):
 	press = MagicMock()
 	press.data, press.id = data, "q"
 	press.from_user.id, press.from_user.username = admin, "test"
-	press.message.id, press.message.chat.id, press.message.chat.type = message_id, admin, "private"
+	press.message.id = press.message.message_id = message_id
+	press.message.chat.id, press.message.chat.type = admin, "private"
 	press.message.chat.is_forum = False
 	# A mock is not telebot's CallbackQuery, so the reply context reads the
 	# chat from the press itself.
@@ -8846,33 +8805,29 @@ def test_settings_from_start_go_back_to_the_first_screen():
 
 
 def test_a_command_that_only_says_something_leaves_the_menu_where_it_was():
-	"""/version from the menu: said below, and the menu neither deleted nor painted over."""
+	"""Nothing to start, from the menu: said below, and the menu neither deleted nor painted over."""
 	calls, add_message = _queue_recorder()
-	original = (dcb.message_queue.add_message, dcb.delete_message_later, commands.delete_message_later)
+	original = dcb.message_queue.add_message, dcb.COMMAND_ACTIONS["/version"]
 	dcb.message_queue.add_message = add_message
-	# In commands too, which imported its own name for it: left there, the real
-	# timer deleted message 501 fifteen seconds later, in whichever test was
-	# running with delete_message stubbed.
-	dcb.delete_message_later = commands.delete_message_later = lambda sent, seconds: None
+	dcb.COMMAND_ACTIONS["/version"] = lambda **kw: dcb.send_message(message="nada que iniciar")
 	try:
 		admin = _press_as_admin("startCommand|version", 702)
 		kinds = [name for name, _ in calls]
 		assert kinds == ["_send_message_direct"], kinds
 		assert dcb.start_origin(admin, 702) is None
 	finally:
-		dcb.message_queue.add_message, dcb.delete_message_later, commands.delete_message_later = original
+		dcb.message_queue.add_message, dcb.COMMAND_ACTIONS["/version"] = original
 
 
 def _typed(text):
 	"""What reaches Telegram when the administrator types `text`."""
 	calls, add_message = _queue_recorder()
-	original = dcb.message_queue.add_message, dcb.delete_message_later
+	original = dcb.message_queue.add_message
 	dcb.message_queue.add_message = add_message
-	dcb.delete_message_later = lambda *a, **k: None
 	try:
 		_type_command(text, None, None, None)
 	finally:
-		dcb.message_queue.add_message, dcb.delete_message_later = original
+		dcb.message_queue.add_message = original
 	return [args for name, args in calls if name == "_send_message_direct"]
 
 
@@ -8920,9 +8875,10 @@ def test_a_bare_menu_sent_by_the_bot_itself_has_no_way_back():
 
 def test_what_replaces_a_menu_from_start_keeps_the_way_back():
 	"""
-	A press that deletes its message and sends another —a task of /schedule, a
+	A press that leaves its message for another —a task of /schedule, a
 	confirmation— lost the way back with the message it was noted against.
 	"""
+	dcb.schedule_manager.add({"name": "sustituye", "cron": "@daily", "action": "mute", "minutes": 5})
 	calls, add_message = _queue_recorder()
 	original = dcb.message_queue.add_message
 	dcb.message_queue.add_message = add_message
@@ -8930,17 +8886,19 @@ def test_what_replaces_a_menu_from_start_keeps_the_way_back():
 	try:
 		dcb.set_start_origin(admin, 703, "automation")
 		_press_as_admin("schedPick|edit", 703)
-		assert dcb.start_origin(admin, 703) is None
-		sends = [args for name, args in calls if name == "_send_message_direct"]
-		with_buttons = [args for args in sends if args[2] is not None]
-		if with_buttons:
-			# The list has a Back of its own, to the menu of /schedule, and it
-			# is that menu that goes back to /start.
-			assert _nav(with_buttons[-1][2]) == ["schedMenu", "cerrar"], _nav(with_buttons[-1][2])
+		assert dcb.start_origin(admin, 703) == "automation"
+		(name, args), = calls
+		assert name == "_edit_message_text_direct" and args[1] == 703, calls
+		# The list has a Back of its own, to the menu of /schedule, and it
+		# is that menu that goes back to /start.
+		assert _nav(args[4]) == ["schedMenu", "cerrar"], _nav(args[4])
 		# Nothing is left pending for whoever is handled next on this thread.
 		assert dcb.pending_start_origin() is None
 	finally:
 		dcb.message_queue.add_message = original
+		for task in dcb.schedule_manager.all():
+			if task["name"] == "sustituye":
+				dcb.schedule_manager.delete(task["id"])
 
 
 def test_back_from_info_goes_to_the_list_of_containers():
@@ -9036,8 +8994,9 @@ def test_back_from_a_task_of_schedule_goes_one_screen_at_a_time():
 		dcb.set_start_origin(admin, message_id, "automation")
 		_press_as_admin(press, message_id)
 		assert dcb.pending_start_origin() is None
-		sends = [args for name, args in calls if name == "_send_message_direct" and args[2] is not None]
-		return _nav(sends[-1][2])
+		(name, args), = calls
+		assert name == "_edit_message_text_direct" and args[1] == message_id, calls
+		return _nav(args[4])
 
 	try:
 		assert nav_after(f"schedOpen|{task['id']}", 711) == ["schedPick|edit", "cerrar"]
@@ -9121,21 +9080,6 @@ def test_what_an_action_answers_gets_no_way_back():
 		dcb.message_queue.add_message = original
 
 
-def test_a_picker_from_start_with_nothing_to_offer_still_goes_back():
-	"""A host that stops answering left the menu as a line of text, with no button at all."""
-	_with_hosts(HOST_FIXTURE, unreachable=("nas",))
-	try:
-		dcb.set_start_origin(1, 720, "containers")
-		_, markup = harness.capture_edit(dcb, dcb.render_picker_for_host, 1, 720, "Stop", "h_nas")
-		assert _nav(markup) == ["startCategory|containers", "cerrar"], markup
-		# Typed by hand, as it was.
-		_, markup = harness.capture_edit(dcb, dcb.render_picker_for_host, 1, 721, "Stop", "h_nas")
-		assert markup is None
-	finally:
-		dcb.clear_start_origin(1, 720)
-		_restore_hosts()
-
-
 def test_a_schedule_question_remembers_where_it_was_opened_from():
 	"""
 	Adding or editing a task is several messages; the menu sent when it ends
@@ -9157,8 +9101,9 @@ def test_a_schedule_question_remembers_where_it_was_opened_from():
 		calls.clear()
 		schedules.close(77, state)
 		schedules.send_menu()
-		sends = [args for name, args in calls if name == "_send_message_direct"]
-		assert _nav(sends[-1][2]) == ["startCategory|automation", "cerrar"], _nav(sends[-1][2])
+		edits = [args for name, args in calls if name == "_edit_message_text_direct"]
+		assert edits[-1][1] == state["prompt"], calls
+		assert _nav(edits[-1][4]) == ["startCategory|automation", "cerrar"], _nav(edits[-1][4])
 	finally:
 		schedules.forget_state(77)
 		dcb.clear_reply_context()

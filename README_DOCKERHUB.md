@@ -56,6 +56,8 @@ docker compose up -d
 
 Abre Telegram, busca tu bot y envíale `/start`. Verás el menú principal con botones. Ya está: `/list` te muestra tus contenedores.
 
+> **Importante:** los mensajes llevan títulos, listas, tablas y los botones dentro, algo que Telegram añadió durante el verano de 2026: usa una app de Telegram actualizada. Una más antigua no los mostrará bien.
+
 > ⚠️ **Mapea siempre un volumen en `/app/config`**: ahí se guardan los ajustes, las programaciones y la caché de actualizaciones. Sin él lo pierdes todo al recrear el contenedor.
 
 ### 🔄 ¿Vienes de la 4.x? No tienes que cambiar nada
@@ -175,7 +177,7 @@ Si el último comando te devuelve las versiones de cliente y servidor, el bot va
 
 > ⚠️ `tcp://` sin TLS **no tiene autenticación**: cualquiera que llegue a ese puerto controla el Docker de esa máquina. Úsalo solo en una red de confianza, nunca expuesto a internet. Y no actualices desde el bot el socket proxy por el que llega a un host: se quedaría sin conexión a mitad (márcalo con `DCB-Ignore-Check-Updates`).
 
-Un host caído se marca en 🔴 y no frena a los demás, y puedes **pausar** el que sepas que va a estar apagado. El paso a paso completo, con Synology, UnRAID y TLS, está en [GitHub](https://github.com/dgongut/docker-controller-bot).
+Un host caído sale en rojo y no frena a los demás, y puedes **pausar** el que sepas que va a estar apagado. El paso a paso completo, con Synology, UnRAID y TLS, está en [GitHub](https://github.com/dgongut/docker-controller-bot).
 
 ---
 
@@ -199,9 +201,11 @@ Si aun así prefieres no enviarlas, se desactivan desde `/settings` → *Estadí
 
 **Si configuro un canal de notificaciones, ¿se duplican los avisos?** No. Los cambios de estado de los contenedores (arranque, parada, caída y actualizaciones automáticas) van **solo** al canal. Los menús, los resultados de los comandos y los avisos de actualización con sus botones siguen en el chat.
 
-**Un host aparece en 🔴, ¿qué hago?** Púlsalo en `/settings` → **🖥️ Hosts de Docker**: te dice el motivo exacto y puedes reintentar. Para diagnosticarlo, `ssh usuario@maquina docker version` desde la máquina del bot te da el mismo error con todo el detalle.
+**Un host aparece en rojo, ¿qué hago?** Púlsalo en `/settings` → **🖥️ Hosts de Docker**: te dice el motivo exacto y puedes reintentar. Para diagnosticarlo, `ssh usuario@maquina docker version` desde la máquina del bot te da el mismo error con todo el detalle.
 
 **Tengo varios hosts, ¿cómo sé dónde está cada contenedor?** `/list` los agrupa por máquina, cada aviso dice de qué host habla, y los menús te preguntan primero el host. Si dos máquinas tienen un contenedor con el mismo nombre, el bot te pregunta cuál.
+
+**¿Cómo sé que esta imagen es la del código de GitHub?** La construye y la firma [GitHub Actions](https://github.com/dgongut/docker-controller-bot/actions/workflows/docker-image.yml) desde el tag de cada versión, con el registro a la vista (desde la 5.8.0). Se comprueba con `gh attestation verify oci://docker.io/dgongut/docker-controller-bot:latest --owner dgongut`.
 
 **¿Hay algo que el bot no pueda actualizar?** Los contenedores lanzados con `--rm` y el que da red al propio bot (por ejemplo, el bot detrás de una VPN). En los dos casos te explica por qué.
 

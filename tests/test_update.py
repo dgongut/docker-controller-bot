@@ -567,17 +567,20 @@ def test_a_container_is_stopped_with_the_grace_period_it_asked_for():
 
 
 def test_nothing_stops_a_container_behind_the_helpers_back():
-	"""A bare stop() comes back on the 30 s client timeout; one with t=10 cuts a longer grace short."""
+	"""
+	A bare stop() comes back on the 30 s client timeout; one with t=10 cuts a
+	longer grace short, which is what a bare restart() does.
+	"""
 	import re
 	offenders = []
 	for name in ("core.py", "docker_update.py", "docker_compose_manager.py", "callbacks.py"):
 		with open(os.path.join(harness.SRC, name), encoding="utf-8") as f:
 			for number, line in enumerate(f, 1):
-				if re.search(r"\bcontainer\.stop\(", line) and "def stop_container" not in line:
+				if re.search(r"\bcontainer\.(stop|restart)\(", line) and "def stop_container" not in line:
 					offenders.append(f"{name}:{number}: {line.strip()}")
 	# The helper itself. The rollback stops `new_container`, created a moment
 	# ago with no grace period of its own, and does not match.
-	allowed = ("container.stop(timeout=grace)",)
+	allowed = ("container.stop(timeout=stop_grace(container))", "container.restart(timeout=stop_grace(container))")
 	offenders = [o for o in offenders if not o.endswith(allowed)]
 	assert not offenders, "\n".join(offenders)
 

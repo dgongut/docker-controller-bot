@@ -1,0 +1,2581 @@
+"""
+The buttons inside the messages, and the messages that turn into others.
+
+Phone stands in for Telegram and the app: it takes the rich messages the bot
+sends, reads them the way Telegram does, keeps what is on screen, and hands a
+message back with a press as the API would. The bot's own queue, dispatcher
+and text handler run for real.
+"""
+
+import html
+import json
+import os
+import re
+import time
+from datetime import datetime
+from unittest.mock import MagicMock
+
+import telebot
+from telebot.apihelper import ApiTelegramException
+from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+import harness
+import i18n
+from harness import Rich
+
+dcb, store, _root = harness.load_bot(env={"LANGUAGE": "ES", "BUTTON_COLUMNS": "3"})
+import buttons
+import callback_registry
+from docker_compose_manager import ComposeProjectInfo
+import formatting
+import schedules
+import test_bot as tb
+
+ADMIN = int(str(dcb.TELEGRAM_ADMIN).split(",")[0])
+HOST = tb.HOST_FIXTURE[0]["id"]
+
+
+def text(key, *args):
+	return i18n.get_text(key, *args)
+
+
+def plain(content):
+	"""What is read of a text, whatever its markup, its blank lines and its spaces."""
+	return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", content))).strip()
+
+
+def received(blocks):
+	"""A message as telebot hands it over, from what Telegram would answer."""
+	return telebot.types.Message.de_json({
+		"message_id": 1, "date": 1, "chat": {"id": ADMIN, "type": "private"}, "rich_message": {"blocks": blocks}})
+
+
+class Phone:
+	"""The chat with the administrator, as they see it."""
+
+	def __init__(self, refuses_rich=False):
+		self.screen, self.log, self.refuses_rich = {}, [], refuses_rich
+		self.next_id = 900
+		self.edits = {}
+		# The ones over 48 hours old, which Telegram does not let be deleted.
+		self.old = set()
+		# What each message sent made its phone do. An edit makes no sound.
+		self.rang = {}
+		# Each edit a second after the one before, unless a test stops the clock.
+		self.clock, self.tick = int(time.time()), 1
+
+	def __enter__(self):
+		# Its messages are numbered from the start in every test.
+		dcb._shown.clear()
+		dcb._left_messages.clear()
+		dcb.action_lines._lines.clear()
+		for message_id in range(self.next_id, self.next_id + 50):
+			dcb.clear_start_origin(ADMIN, message_id)
+		self._reading, dcb.READING_SECONDS = dcb.READING_SECONDS, 0
+		self._bot = {name: getattr(dcb.bot, name) for name in (
+			"send_message", "send_rich_message", "edit_message_text", "edit_message_reply_markup", "edit_message_media",
+			"delete_message", "send_document", "answer_callback_query")}
+		self._add = dcb.message_queue.add_message
+		dcb.message_queue.add_message = self._run
+		dcb.bot.send_message = lambda chat_id, message, reply_markup=None, **kw: self._send(message, reply_markup, **kw)
+		dcb.bot.send_rich_message = lambda chat_id, rich, **kw: self._send(None, None, rich, **kw)
+		dcb.bot.edit_message_text = self._edit
+		dcb.bot.edit_message_reply_markup = lambda chat_id, message_id, reply_markup=None: self._edit(
+			self.screen[message_id]["text"], chat_id, message_id, reply_markup=reply_markup)
+		dcb.bot.edit_message_media = self._media
+		dcb.bot.delete_message = self._delete
+		dcb.bot.send_document = lambda chat_id, **kw: self.log.append(("document", None)) or MagicMock()
+		dcb.bot.answer_callback_query = lambda *a, **kw: None
+		return self
+
+	def __exit__(self, *exc):
+		dcb.message_queue.add_message = self._add
+		dcb.READING_SECONDS = self._reading
+		for name, value in self._bot.items():
+			setattr(dcb.bot, name, value)
+		for clear in (dcb.clear_text_input_state, dcb.clear_command_request_state, dcb.clear_port_check_request_state,
+					schedules.forget_state):
+			clear(ADMIN)
+
+	def _run(self, func, *args, wait_for_result=False, idempotent=True, **kwargs):
+		try:
+			return func(*args, **kwargs)
+		except ApiTelegramException:
+			return None
+
+	def _refuse(self, why):
+		raise ApiTelegramException("x", None, {"error_code": 400, "description": f"Bad Request: {why}"})
+
+	def _content(self, message, markup, rich):
+		if rich is None:
+			tb._assert_telegram_html(message, message[:60])
+			return {"text": message, "markup": markup if isinstance(markup, InlineKeyboardMarkup) and markup.keyboard else None, "blocks": None}
+		if self.refuses_rich:
+			self._refuse("rich messages are not allowed here")
+		return {"text": None, "markup": None, "blocks": Rich(rich.html).blocks}
+
+	def _handed(self, message_id):
+		sent = MagicMock(message_id=message_id)
+		sent.chat.id = ADMIN
+		return sent
+
+	def _send(self, message, markup, rich=None, disable_notification=False, **kw):
+		content = self._content(message, markup, rich)
+		self.next_id += 1
+		self.screen[self.next_id] = content
+		self.log.append(("send", self.next_id))
+		self.rang[self.next_id] = not disable_notification
+		return self._handed(self.next_id)
+
+	def _edit(self, message=None, chat_id=None, message_id=None, rich_message=None, reply_markup=None, **kw):
+		if message_id not in self.screen:
+			self._refuse("message to edit not found")
+		content = self._content(message, reply_markup, rich_message)
+		if content == self.screen[message_id]:
+			self._refuse("message is not modified")
+		self.screen[message_id] = content
+		self.clock += self.tick
+		self.edits[message_id] = self.clock
+		self.log.append(("edit", message_id))
+		return self._handed(message_id)
+
+	def _media(self, media, chat_id=None, message_id=None, reply_markup=None):
+		self.screen[message_id] = {"text": media.caption, "markup": reply_markup, "blocks": None, "document": media.media.name}
+		self.log.append(("edit", message_id))
+		return self._handed(message_id)
+
+	def _delete(self, chat_id, message_id):
+		if message_id in self.old:
+			self._refuse("message can't be deleted for everyone")
+		if self.screen.pop(message_id, None) is not None:
+			self.log.append(("delete", message_id))
+
+	# What is on screen
+
+	@property
+	def last(self):
+		return max(self.screen)
+
+	def message(self, message_id):
+		content = self.screen[message_id]
+		if content["blocks"] is not None:
+			return received(content["blocks"])
+		handed = MagicMock(spec=telebot.types.Message, json={}, html_text=content["text"], reply_markup=content["markup"])
+		return handed
+
+	def reads(self, message_id=None):
+		"""Without when a problem happened nor what the bot's log said, which are of the moment."""
+		shown = buttons.message_html(self.message(message_id or self.last)) or ""
+		shown = re.sub(r"<details><summary>📄 .*?</details>", "", shown, flags=re.DOTALL)
+		return plain(re.sub(r"(?: · |\n)<tg-time[^>]*>.*?</tg-time>", "", shown, flags=re.IGNORECASE))
+
+	def sounds(self):
+		"""What is in the chat, in order, and whether it made a sound."""
+		return [(self.reads(message_id), self.rang[message_id]) for message_id in sorted(self.screen)]
+
+	def styles(self, message_id=None):
+		return harness.keyboard_styles(buttons.message_markup(self.message(message_id or self.last)))
+
+	def data(self, message_id=None):
+		markup = buttons.message_markup(self.message(message_id or self.last))
+		return harness.keyboard_callbacks(markup) if markup else []
+
+	def labels(self, message_id=None):
+		markup = buttons.message_markup(self.message(message_id or self.last))
+		return harness.keyboard_labels(markup) if markup else []
+
+	# What the administrator does
+
+	def press(self, data, message_id=None):
+		message_id = message_id or self.last
+		assert data in self.data(message_id), (data, self.data(message_id))
+		self.log.clear()
+		dcb.button_controller(self.call(data, message_id))
+
+	def call(self, data, message_id):
+		"""A press, with its message as it is right now."""
+		message = self.message(message_id)
+		message.message_id = message.id = message_id
+		message.chat = MagicMock(id=ADMIN, type="private", is_forum=False)
+		message.date, message.edit_date, message.message_thread_id = int(time.time()), self.edits.get(message_id), None
+		call = MagicMock(spec=telebot.types.CallbackQuery)
+		call.data, call.id, call.message, call.from_user = data, "q", message, MagicMock(id=ADMIN, username="test")
+		return call
+
+	def type(self, typed):
+		self.log.clear()
+		message = MagicMock(text=typed, message_id=5, message_thread_id=None, reply_to_message=None)
+		message.from_user.id, message.from_user.username = ADMIN, "test"
+		message.chat.id, message.chat.type, message.chat.is_forum = ADMIN, "private", False
+		dcb.handle_text(message)
+
+
+def _keyboard(*rows):
+	return InlineKeyboardMarkup(keyboard=[[InlineKeyboardButton(label, callback_data=data) for label, data in row] for row in rows])
+
+
+# ============================================================================
+# A SCREEN AS A RICH MESSAGE, AND BACK
+# ============================================================================
+
+def test_a_screen_is_read_back_as_it_was():
+	markup = InlineKeyboardMarkup(keyboard=[
+		[buttons.state_button("Sí", True, "a|1"), buttons.state_button("No", False, "a|2")],
+		[InlineKeyboardButton('<a> & "b"', callback_data='x|"&<')]])
+	message = ('<b>título</b> &lt;1&gt;\nsegunda <a href="https://x.y/?a=1&amp;b=2">línea</a>\n\n'
+				"<i>otro</i> <code>párrafo</code>\n<pre>una\n\n  dos   tres</pre>\n\nfinal")
+	back = received(Rich(buttons.rich_html(message, markup)).blocks)
+	assert buttons.message_html(back) == (
+		'<b>título</b> &lt;1&gt;\nsegunda <a href="https://x.y/?a=1&amp;b=2">línea</a>\n\n'
+		"<i>otro</i> <code>párrafo</code>\n\n<pre>una\n\n  dos   tres</pre>\n\nfinal")
+	keyboard = buttons.message_markup(back)
+	assert [(b.text, b.callback_data, b.style) for row in keyboard.keyboard for b in row] == [
+		("Sí", "a|1", "success"), ("No", "a|2", "danger"), ('<a> & "b"', 'x|"&<', None)]
+	assert buttons.is_rich(back) and not buttons.is_rich(MagicMock())
+
+
+def test_a_tag_around_several_paragraphs_holds_in_each():
+	"""Each paragraph stands alone: Telegram refuses one that leaves a tag open."""
+	blocks = Rich(buttons.rich_html("<b>uno <i>dos\n\ntres</i> cuatro\n\n\ncinco</b>", _keyboard([("x", "x")]))).blocks
+	assert [plain(buttons._text_html(block["text"])) for block in blocks[:-1]] == ["uno dos", "tres cuatro", "cinco"]
+
+
+def test_indentation_is_kept():
+	"""The tasks of /schedule are indented under their name, and HTML drops spaces at the start of a line."""
+	blocks = Rich(buttons.rich_html("<b>1. copia</b>\n  <b>Cron:</b> @daily", _keyboard([("x", "x")]))).blocks
+	assert "\n\u00a0\u00a0" in re.sub(r"<[^>]+>", "", buttons._text_html(blocks[0]["text"])), blocks
+
+
+def test_the_rows_are_the_ones_asked_for():
+	"""
+	A long name shares its row like any other, cut if it has to be: given one
+	of its own, it left the short one beside it alone, and the columns chosen
+	in /settings meant nothing.
+	"""
+	rows = [[("📦 media (3)", "a"), ("🟢 cache", "b")], [("💚 sano", "c"), ("🟢 un-contenedor-con-nombre-largo", "d")]]
+	back = buttons.message_markup(received(Rich(buttons.rich_html("x", _keyboard(*rows))).blocks))
+	assert [[button.callback_data for button in row] for row in back.keyboard] == [["a", "b"], ["c", "d"]]
+
+
+LAYOUT = "\n".join((
+	formatting.title("🫡 <i>Bot</i>", 1), "v5", "", "un <b>párrafo</b>", "con dos líneas",
+	formatting.title("Parte", 3), formatting.bullets(["uno", "<b>dos</b>\n1.0 → <b>1.1</b>", "a &lt; b"]),
+	formatting.table([("CPU", "0.0%"), ("ls\npwd", "")]), formatting.table([("8080", "web")], ("Puerto", "Contenedor")),
+	formatting.folded("Log", "<pre>uno\n  dos</pre>\n" + formatting.bullets(["x"])), "<hr/>",
+	formatting.footer(f"visto {formatting.time_ago(1766620800, 'hace 1 h')}\nfin")))
+
+
+def test_titles_lists_tables_and_folded_parts_are_blocks():
+	blocks = Rich(buttons.rich_html(LAYOUT)).blocks
+	assert [block["type"] for block in blocks] == [
+		"heading", "paragraph", "paragraph", "heading", "list", "table", "table", "details", "divider", "footer"], blocks
+	assert [block["size"] for block in blocks if block["type"] == "heading"] == [1, 3], blocks
+	assert [cell.get("is_header") for cell in blocks[6]["cells"][0]] == [True, True], blocks[6]
+	assert [block["type"] for block in blocks[7]["blocks"]] == ["pre", "list"], blocks[7]
+
+
+def test_what_a_message_is_laid_out_with_is_read_back_as_it_was():
+	"""Going back paints a screen again from what Telegram hands over."""
+	for screen in (LAYOUT, "🖥️ <b>nas</b> · " + formatting.title("Título") + "\ntexto"):
+		once = buttons.rich_html(screen)
+		handed = received(Rich(once).blocks)
+		assert buttons.rich_html(buttons.message_html(handed)) == once, buttons.message_html(handed)
+
+
+def test_why_a_host_does_not_answer_is_a_quote():
+	for reason, kind in (("connection refused", "blockquote"), ("x &lt;b&gt; " * 40, "expandable_blockquote")):
+		once = buttons.rich_html(text("host_down", "nas", "hace 2 min", reason))
+		blocks = Rich(once).blocks
+		assert [block["type"] for block in blocks] == ["heading", "paragraph", kind, "paragraph"], blocks
+		assert buttons.rich_html(buttons.message_html(received(blocks))) == once, buttons.message_html(received(blocks))
+	# Nothing to quote, no quote: Telegram refuses an empty one.
+	screen = text("list_host_unreachable", "nas", "")
+	assert [block["type"] for block in Rich(buttons.rich_html(screen)).blocks] == ["heading"], screen
+	assert "blockquote" not in buttons.plain_html(screen), screen
+
+
+def test_a_date_is_never_longer_than_telegram_takes():
+	"""One character more and it refuses the whole message: no /info arrived, neither rich nor plain."""
+	assert formatting.time_ago(1766620800, "x" * 32) == "x" * 32
+	assert Rich(buttons.rich_html(formatting.time_ago(1766620800, "x" * 31))).blocks
+	for language in ("es", "en", "de", "it", "nl", "ru", "gl", "cat"):
+		with open(os.path.join(harness.SRC, "locale", f"{language}.json"), encoding="utf-8") as file:
+			texts = json.load(file)
+		for unit in ("info_days", "info_hours", "info_minutes", "info_seconds"):
+			for key in ("info_ago", "time_in"):
+				said = texts[key].replace("$1", texts[unit].replace("$1", "365" if unit == "info_days" else "59"))
+				assert len(said) <= formatting.DATE_TEXT_MAX and "$" not in said, (language, key, said)
+
+
+def test_where_there_are_no_blocks_the_same_text_is_read():
+	tb._assert_telegram_html(LAYOUT)
+	assert buttons.plain_html(LAYOUT) == (
+		"<b>🫡 <i>Bot</i></b>\nv5\n\nun <b>párrafo</b>\ncon dos líneas\n<b>Parte</b>\n• uno\n• <b>dos</b>\n   1.0 → <b>1.1</b>\n• a &lt; b\n"
+		"CPU: 0.0%\nls\npwd\n8080 · web\n<b>Log</b>\n<pre>uno\n  dos</pre>\n• x\n\n"
+		'visto <tg-time unix="1766620800" format="r">hace 1 h</tg-time>\nfin'), buttons.plain_html(LAYOUT)
+
+
+def test_the_host_goes_under_the_title():
+	screen = "🖥️ <b>nas</b> · " + formatting.title("Reiniciar") + "\nPulsa en uno"
+	kinds = [(block["type"], plain(buttons._text_html(block["text"]))) for block in Rich(buttons.rich_html(screen)).blocks]
+	assert kinds == [("heading", "Reiniciar"), ("paragraph", "🖥️ nas Pulsa en uno")], kinds
+	assert buttons.plain_html(screen) == "<b>Reiniciar</b>\n🖥️ <b>nas</b>\nPulsa en uno"
+
+
+def test_every_text_is_one_telegram_takes_in_every_language():
+	"""With its blocks and without them, whatever goes in its places."""
+	for language in ("es", "en", "de", "it", "nl", "ru", "gl", "cat"):
+		with open(os.path.join(harness.SRC, "locale", f"{language}.json"), encoding="utf-8") as file:
+			for key, value in json.load(file).items():
+				if not key.startswith(("menu_", "debug_")):
+					tb._assert_telegram_html(re.sub(r"\$\d", "x", value), f"{language}: {key}")
+
+
+def test_a_problem_says_where_what_and_when_on_one_line():
+	"""Three short facts on three lines read as loose ends."""
+	crash = _event("die")
+	crash["Actor"]["Attributes"]["exitCode"] = "1"
+	tb._with_hosts(tb.HOST_FIXTURE, unreachable=())
+	original = dcb.is_muted
+	dcb.is_muted = lambda: False
+	monitor = dcb.DockerEventMonitor("h_nas")
+	monitor._last_logs = monitor._last_health_output = lambda container_id: None
+	try:
+		for events, line, said in (((crash,), f"🖥️ nas · {text('info_exit_code')} 1 · ", None),
+									((_event("oom"), crash), "🖥️ nas · ", text("container_oom", "x").split("\n")[-1]),
+									((_event("health_status: unhealthy"),), "🖥️ nas · ", text("container_unhealthy", "x").split("\n")[-1]),
+									((_event("health_status: healthy"),), "🖥️ nas · ", None)):
+			with Phone() as phone:
+				for one in events:
+					monitor._handle_event(one)
+				title, facts = phone.screen[phone.last]["blocks"][:2]
+				lines = buttons._text_html(facts["text"]).split("\n")
+				assert title["type"] == "heading" and plain(lines[0]).startswith(line.strip()) and "<tg-time" in lines[0], phone.screen
+				assert lines[1:] == ([said] if said else []), lines
+	finally:
+		dcb.is_muted = original
+		tb._restore_hosts()
+
+
+def test_a_notice_of_a_failure_has_a_title_and_what_can_be_done():
+	"""And no Close: it is what happened, and stays in the chat."""
+	monitor, undo = _events({})
+	monitor._inspect = lambda container_id: MagicMock(logs=lambda **kw: b"ERROR: <sin base de datos>\nfin")
+	crash = _event("die")
+	crash["Actor"]["Attributes"]["exitCode"] = "1"
+	try:
+		with Phone() as phone:
+			monitor._handle_event(crash)
+			blocks = phone.screen[phone.last]["blocks"]
+			assert [block["type"] for block in blocks] == ["heading", "paragraph", "details", "buttons"], blocks
+			assert plain(buttons._text_html(blocks[2]["summary"])) == text("container_last_logs"), blocks
+			assert "<sin base de datos>" in phone.reads() and [data.rsplit("|", 1)[0] for data in phone.data()] == ["noticeLogs", "act|run"], phone.data()
+	finally:
+		undo()
+
+
+def test_every_settings_screen_is_one_telegram_takes_in_every_language():
+	tb._with_hosts(tb.HOST_FIXTURE)
+	language = store.get("bot.language")
+	try:
+		for code in dcb.SUPPORTED_LANGUAGES:
+			store.set("bot.language", code)
+			screens = [dcb.build_settings(), dcb.build_settings_updates(), dcb.build_settings_update_when(),
+						dcb.build_settings_update_interval_pick(), dcb.build_settings_update_time_pick(),
+						dcb.build_settings_telemetry(), dcb.build_telemetry_preview(), dcb.build_settings_hosts(),
+						dcb.build_settings_host("h_nas"), dcb.build_settings_host_remove("h_nas"), dcb.build_start_menu()]
+			screens += [dcb.build_start_category(key) for key in dcb.START_CATEGORY_COMMANDS]
+			for message, markup in screens:
+				back = received(Rich(buttons.rich_html(message, markup)).blocks)
+				assert plain(buttons.message_html(back)) == plain(message), (code, message[:80])
+				assert harness.keyboard_callbacks(buttons.message_markup(back)) == harness.keyboard_callbacks(markup)
+	finally:
+		store.set("bot.language", language)
+		tb._restore_hosts()
+
+
+# ============================================================================
+# WHAT A COLOR SAYS
+# ============================================================================
+
+def test_a_switch_is_green_or_red():
+	was = store.get("bot.multi_selection")
+	try:
+		for value, style in ((True, "success"), (False, "danger")):
+			store.set("bot.multi_selection", value)
+			assert harness.keyboard_styles(dcb.build_settings()[1])[text("button_settings_multi_selection")] == style
+	finally:
+		store.set("bot.multi_selection", was)
+
+
+def test_a_container_has_its_icon_and_no_color():
+	"""A list of names in green and red did not read as containers."""
+	containers = [tb._container("web", "running"), tb._container("parado", "exited")]
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	try:
+		markup, _standalone = dcb.build_hierarchical_keyboard(containers, "Logs", False, host_id=HOST)
+	finally:
+		tb._restore_hosts()
+	styles = harness.keyboard_styles(markup)
+	assert "🟢 web" in styles and "🔴 parado" in styles and not any(styles.values()), styles
+	listed = dcb.build_generic_keyboard([["h:abc12", "web"], ["h:def34", "cache"]], {"h:abc12"}, None, "Update")
+	styles = harness.keyboard_styles(listed)
+	assert styles["✅ web"] is None and styles["➕ cache"] is None, styles
+
+
+def test_what_deletes_is_red():
+	assert harness.keyboard_styles(dcb.create_confirm_keyboard("delete|x", "button_confirm_delete", style=buttons.RED))[
+		text("button_confirm_delete")] == "danger"
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.confirm_prune("Images", HOST)
+		assert phone.styles()[text("button_confirm")] == "danger", phone.styles()
+		dcb.clear_reply_context()
+
+
+# ============================================================================
+# ONE MESSAGE THAT CHANGES, INSTEAD OF ONE DELETED AND ANOTHER SENT
+# ============================================================================
+
+def _prune_answers(result):
+	owner = MagicMock()
+	owner.prune_images.side_effect = lambda: result
+	owner.prune_preview.return_value = None
+	original = dcb.manager
+	dcb.manager = lambda host_id=None: owner
+	return lambda: setattr(dcb, "manager", original)
+
+
+def test_a_prune_is_one_message_from_the_menu_to_what_it_freed():
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	undo = _prune_answers(("liberado", "imagen a\nimagen b", True))
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.send_prune_menu()
+			dcb.clear_reply_context()
+			menu, first = phone.last, phone.data()
+			phone.press(f"prune|confirmPruneImages|{HOST}")
+			assert phone.log == [("edit", menu)], phone.log
+			assert phone.data() == [f"prune|pruneImages|{HOST}", dcb.PREVIOUS_SCREEN, "cerrar"], phone.data()
+			assert text("button_close") in phone.labels() and text("button_cancel") not in phone.labels()
+
+			# Back is the same menu, on the same message.
+			phone.press(dcb.PREVIOUS_SCREEN)
+			assert phone.log == [("edit", menu)] and phone.data() == first, (phone.log, phone.data())
+			phone.press(f"prune|confirmPruneImages|{HOST}")
+			phone.press(f"prune|pruneImages|{HOST}")
+			assert {kind for kind, _ in phone.log} == {"edit"}, phone.log
+			assert list(phone.screen) == [menu] and phone.screen[menu]["document"].endswith(".txt"), phone.screen
+	finally:
+		undo()
+		tb._restore_hosts()
+
+
+def test_a_question_with_nothing_behind_it_is_cancelled():
+	"""Back needs somewhere to go: a question sent on its own only has Cancel."""
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.confirm_prune("Images", HOST)
+		dcb.clear_reply_context()
+		assert phone.data() == [f"prune|pruneImages|{HOST}", "cerrar"], phone.data()
+		assert text("button_cancel") in phone.labels() and text("button_close") not in phone.labels()
+
+
+def test_closing_leaves_nothing():
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.send_prune_menu()
+		dcb.clear_reply_context()
+		phone.press("cerrar")
+		assert not phone.screen and phone.log[-1][0] == "delete", phone.log
+
+
+def test_what_follows_something_typed_is_at_the_end_of_the_chat():
+	"""
+	The question may be far above by then, with notifications arriving while
+	it was answered: painted on it, the next step was out of sight.
+	"""
+	original = (dcb.name_by_reference, dcb.locate_container_on_host, dcb.execute_command, dcb.send_picker)
+	ran, listed = [], []
+	dcb.send_picker = lambda action: listed.append(action) or dcb.send_message(message="lista")
+	dcb.name_by_reference = lambda ref, since: ("nginx", None)
+	dcb.locate_container_on_host = lambda host_id, name: ("abc12", None)
+	dcb.execute_command = lambda ref, name, command, **kw: ran.append(command)
+	ref = dcb.make_ref(HOST, "abc12")
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.send_message(message="elige", reply_markup=_keyboard([("nginx", f"askCommand|{ref}")], [("x", "cerrar")]))
+			dcb.clear_reply_context()
+			picker = phone.last
+			phone.press(f"askCommand|{ref}")
+			assert phone.data() == [dcb.PREVIOUS_SCREEN, "cerrar"] and phone.last == picker
+			# Nothing typed yet: back is the list, on the same message, and
+			# what is typed afterwards is no answer to a question left behind.
+			phone.press(dcb.PREVIOUS_SCREEN)
+			assert phone.data() == [f"askCommand|{ref}", "cerrar"] and phone.reads() == "elige", phone.data()
+			assert dcb.load_command_request_state(ADMIN) is None
+			phone.press(f"askCommand|{ref}")
+			dcb.bot.send_message(ADMIN, "un aviso mientras tanto")
+			notice = phone.last
+			phone.type("ls -la")
+			assert picker not in phone.screen and phone.last > notice and "ls -la" in phone.reads(), phone.screen
+			confirmation = phone.last
+
+			# Back from confirming is typing it again, and back from there a list.
+			phone.press(next(data for data in phone.data() if data.startswith("execBack|")))
+			assert phone.last == confirmation and phone.data() == ["execPicker", "cerrar"]
+			assert dcb.load_command_request_state(ADMIN)
+			phone.press("execPicker")
+			assert listed == ["Exec"] and phone.last == confirmation and dcb.load_command_request_state(ADMIN) is None
+			assert ran == []
+	finally:
+		dcb.name_by_reference, dcb.locate_container_on_host, dcb.execute_command, dcb.send_picker = original
+
+
+def test_a_command_that_runs_is_answered_on_its_question():
+	original, wait = dcb.manager_for, dcb.EXEC_WAIT_SECONDS
+	owner = MagicMock()
+	owner.execute_command.side_effect = lambda **kw: time.sleep(0.3) or ("hola", 0)
+	dcb.manager_for = lambda ref: owner
+	try:
+		for limit in (5, 0.05):
+			# In time, and after the notice that it is still running.
+			dcb.EXEC_WAIT_SECONDS = limit
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				asked = dcb.send_message(message="¿seguro?", reply_markup=_keyboard([("sí", "x")])).message_id
+				dcb.leave_message(asked)
+				dcb.execute_command(dcb.make_ref(HOST, "abc12"), "nginx", "echo hola")
+				dcb.drop_vacant_message()
+				dcb.clear_reply_context()
+				time.sleep(0.6)
+				assert "hola" in phone.reads() and len(phone.screen) == (1 if limit == 5 else 2), (phone.log, phone.screen)
+				assert min(phone.screen) == asked, phone.screen
+	finally:
+		dcb.manager_for, dcb.EXEC_WAIT_SECONDS = original, wait
+
+
+def test_a_setting_that_is_typed_goes_back_to_its_screen():
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.send_settings_menu()
+		dcb.clear_reply_context()
+		menu, main = phone.last, phone.data()
+		phone.press("settingsAskChannel")
+		assert phone.last == menu and phone.data() == ["cancelTextInput", "cerrar"], phone.data()
+		phone.press("cancelTextInput")
+		assert phone.last == menu and phone.data() == main and dcb.load_text_input_state(ADMIN) is None
+
+		phone.press("settingsUpdates")
+		phone.press("settingsUpdateWhen")
+		phone.press("settingsUpdateIntervalPick")
+		phone.press("settingsAskInterval")
+		phone.type("7")
+		assert menu not in phone.screen and "settingsUpdateEvery" in phone.data(), phone.log
+		assert dcb.update_interval_hours() == 7
+		store.set("bot.check_update_every_hours", 4.0)
+
+
+def test_changing_only_the_buttons_keeps_the_text():
+	"""They are part of the message now: ticking a container paints all of it again."""
+	pairs = [[dcb.make_ref(HOST, "abc12"), "nginx"], [dcb.make_ref(HOST, "def34"), "plex"]]
+	original = (dcb.name_by_reference, dcb.locate_container_on_host, dcb.confirm_update)
+	dcb.name_by_reference = lambda ref, since: (dict(pairs)[ref], None)
+	dcb.locate_container_on_host = lambda host_id, name: ({"nginx": "abc12", "plex": "def34"}[name], None)
+	dcb.confirm_update = lambda ref, name: dcb.send_message(
+		message=name, reply_markup=dcb.create_confirm_keyboard(f"update|{ref}", "button_confirm_update"))
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.send_update_list(pairs)
+			dcb.clear_reply_context()
+			listed, message = phone.last, phone.reads()
+			assert "➕ nginx" in phone.labels()
+			phone.press(f"toggleUpdate|{pairs[0][0]}")
+			assert "✅ nginx" in phone.labels() and "➕ plex" in phone.labels(), phone.labels()
+			assert phone.reads() == message and phone.log == [("edit", listed)]
+
+			# To the confirmation and back, the list goes on working.
+			phone.press(next(data for data in phone.data() if data.startswith("confirmUpdateSelected|")))
+			assert phone.last == listed and phone.reads() == "nginx"
+			phone.press(dcb.PREVIOUS_SCREEN)
+			assert phone.reads() == message and "✅ nginx" in phone.labels()
+			phone.press(f"toggleUpdate|{pairs[1][0]}")
+			assert "✅ plex" in phone.labels(), phone.labels()
+	finally:
+		dcb.name_by_reference, dcb.locate_container_on_host, dcb.confirm_update = original
+
+
+def test_a_task_is_made_going_back_and_forth():
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	for task in dcb.schedule_manager.all():
+		dcb.schedule_manager.delete(task["id"])
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			schedules.send_menu()
+			dcb.clear_reply_context()
+			phone.press("schedAdd")
+			phone.press("schedBack")
+			assert "schedAdd" in phone.data() and schedules.load_state(ADMIN) is None, "de la primera se vuelve al menú"
+
+			phone.press("schedAdd")
+			state = lambda: schedules.load_state(ADMIN)
+			asked = [state()["asking"]]
+			answers = {"name": "silencio", "cron": "@daily", "minutes": "10"}
+			while state()["asking"] != "confirm":
+				before = phone.last
+				if state()["asking"] == "action":
+					phone.press("schedAnswer|mute")
+					assert phone.last == before, "pulsando se queda en su mensaje"
+				else:
+					phone.type(answers[state()["asking"]])
+					assert phone.last > before, "escribiendo, uno nuevo"
+				asked.append(state()["asking"])
+				assert len(phone.screen) == 1, (asked, phone.log)
+			for field in reversed(asked[:-1]):
+				phone.press("schedBack")
+				assert state()["asking"] == field and field not in state()["task"], (field, state())
+			phone.press("schedCancel")
+			assert state() is None and not phone.screen
+	finally:
+		tb._restore_hosts()
+
+
+def test_editing_a_task_goes_back_to_it():
+	task = dcb.schedule_manager.add({"name": "silencio", "cron": "@daily", "action": "mute", "minutes": 5})
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			schedules.send_task(task)
+			dcb.clear_reply_context()
+			screen, shown = phone.last, phone.data()
+			assert phone.styles()[text("schedule_button_disable")] == "danger"
+			phone.press(f"schedField|{task['id']}|cron")
+			assert phone.data()[-2:] == ["schedBack", "schedCancel"]
+			phone.press("schedBack")
+			assert phone.last == screen and phone.data() == shown and schedules.load_state(ADMIN) is None
+	finally:
+		dcb.schedule_manager.delete(task["id"])
+
+
+def test_where_rich_messages_are_refused_the_buttons_go_under():
+	with Phone(refuses_rich=True) as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.send_settings_menu()
+		dcb.clear_reply_context()
+		menu = phone.last
+		assert phone.screen[menu]["blocks"] is None and "settingsUpdates" in phone.data()
+		phone.press("settingsUpdates")
+		assert phone.last == menu and "settingsUpdateWhen" in phone.data(), phone.data()
+
+
+def test_a_message_that_can_no_longer_be_edited_is_sent_again():
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.leave_message(77)
+		dcb.send_message(message="hola")
+		dcb.drop_vacant_message()
+		dcb.clear_reply_context()
+		assert phone.log == [("send", phone.last)] and phone.reads() == "hola", phone.log
+
+
+def test_only_the_chat_being_answered_paints_on_the_message_left():
+	"""A notice for another chat —the notification channel— is a message of its own."""
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		left = dcb.send_message(message="menú").message_id
+		dcb.leave_message(left)
+		dcb.send_message(chat_id=-100, message="aviso")
+		assert phone.screen[left]["text"] == "menú"
+		dcb.send_message(message="respuesta")
+		dcb.clear_reply_context()
+		assert phone.screen[left]["text"] == "respuesta"
+
+
+def test_the_notice_of_a_stop_is_painted_on_the_line_that_announced_it():
+	"""
+	"Stopping…" was deleted and "stopped" sent beside it. The event may come
+	while the stop is still being waited for, or just after.
+	"""
+	stops = []
+	owner = MagicMock(host_id=HOST)
+	monitor = dcb.DockerEventMonitor(HOST)
+	died = {"Type": "container", "Action": "die", "id": "abc12",
+			"Actor": {"ID": "abc12", "Attributes": {"name": "nginx", "exitCode": "0"}}}
+	original = (dcb.manager_for, dcb.is_muted, dcb.TELEGRAM_GROUP, dcb.action_lines.GRACE_SECONDS)
+	dcb.manager_for = lambda ref: owner
+	dcb.is_muted = lambda: False
+	try:
+		for during in (True, False):
+			owner.stop_container.side_effect = lambda **kw: monitor._handle_event(died) if during else None
+			with Phone() as phone:
+				dcb.TELEGRAM_GROUP = str(ADMIN)
+				dcb.set_reply_context(ADMIN)
+				dcb.stop(dcb.make_ref(HOST, "abc12"), "nginx")
+				dcb.clear_reply_context()
+				if not during:
+					monitor._handle_event(died)
+				assert [kind for kind, _ in phone.log] == ["send", "edit"], (during, phone.log)
+				assert len(phone.screen) == 1 and "nginx" in phone.reads(), phone.screen
+				stops.append(phone.reads())
+		assert stops[0] == stops[1] and stops[0] != plain(text("stopping", "nginx")), stops
+
+		# Notified in a channel, the line is not theirs to use, and goes.
+		dcb.action_lines.GRACE_SECONDS = 0.05
+		owner.stop_container.side_effect = lambda **kw: None
+		with Phone() as phone:
+			dcb.TELEGRAM_GROUP = "-100"
+			dcb.set_reply_context(ADMIN)
+			dcb.stop(dcb.make_ref(HOST, "abc12"), "nginx")
+			dcb.clear_reply_context()
+			monitor._handle_event(died)
+			time.sleep(0.3)
+			assert [kind for kind, _ in phone.log] == ["send", "send", "delete"], phone.log
+	finally:
+		dcb.manager_for, dcb.is_muted, dcb.TELEGRAM_GROUP, dcb.action_lines.GRACE_SECONDS = original
+
+
+# ============================================================================
+# WHAT GOES WRONG WHEN TWO THINGS HAPPEN AT ONCE
+# ============================================================================
+
+def _events(owner_effects):
+	"""A host whose actions run `owner_effects`, its event monitor, and what undoes it."""
+	owner = MagicMock(host_id=HOST)
+	for name, effect in owner_effects.items():
+		getattr(owner, name).side_effect = effect
+	original = (dcb.manager_for, dcb.is_muted, dcb.TELEGRAM_GROUP, dcb.action_lines.GRACE_SECONDS)
+	dcb.manager_for = lambda ref: owner
+	dcb.is_muted = lambda: False
+	dcb.TELEGRAM_GROUP = str(ADMIN)
+	dcb.action_lines.GRACE_SECONDS = 0.1
+
+	def undo():
+		dcb.manager_for, dcb.is_muted, dcb.TELEGRAM_GROUP, dcb.action_lines.GRACE_SECONDS = original
+	return dcb.DockerEventMonitor(HOST), undo
+
+
+# The code starts the line when there is no host to say before it.
+CRASHED = plain(text("container_failed", "nginx", "1")).replace("código", "Código")
+
+
+def _event(action):
+	return {"Type": "container", "Action": action, "id": "abc12",
+			"Actor": {"ID": "abc12", "Attributes": {"name": "nginx", "exitCode": "0"}}}
+
+
+def test_a_stop_while_muted_leaves_no_line_behind():
+	"""The monitor took the line and then said nothing, being muted: "Stopping…" stayed for good."""
+	real_stop, stop_it = dcb.DockerManager.stop_container, dcb.stop_container
+	dcb.stop_container = lambda container: None
+	reached = MagicMock(host_id=HOST)
+	reached.client.containers.get.return_value = tb._container("nginx", "running")
+
+	def stop(**kw):
+		monitor._handle_event(_event("die"))
+		return real_stop(reached, **kw)
+	monitor, undo = _events({"stop_container": stop})
+	dcb.is_muted = lambda: True
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.stop(dcb.make_ref(HOST, "abc12"), "nginx")
+			dcb.clear_reply_context()
+			time.sleep(0.3)
+			assert [kind for kind, _ in phone.log] == ["send", "edit"], phone.log
+			assert phone.reads() == plain(text("stopped_container", "nginx")), phone.reads()
+	finally:
+		undo()
+		dcb.stop_container = stop_it
+
+
+def test_two_stops_of_the_same_container_leave_one_message():
+	"""The second line took the place of the first, which nobody deleted then."""
+	monitor, undo = _events({"stop_container": lambda **kw: None})
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			for _ in range(2):
+				dcb.stop(dcb.make_ref(HOST, "abc12"), "nginx")
+			dcb.clear_reply_context()
+			monitor._handle_event(_event("die"))
+			time.sleep(0.3)
+			assert len(phone.screen) == 1 and phone.reads() != plain(text("stopping", "nginx")), phone.screen
+	finally:
+		undo()
+
+
+def test_an_error_after_the_notice_does_not_cover_it():
+	"""A stop that times out once the container did stop: both are told."""
+	def stop(**kw):
+		monitor._handle_event(_event("start"))
+		return "no se ha podido"
+	monitor, undo = _events({"stop_container": stop})
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.stop(dcb.make_ref(HOST, "abc12"), "nginx")
+			dcb.clear_reply_context()
+			first, second = sorted(phone.screen)
+			assert phone.reads(first) == plain(text("started_container", "nginx")), phone.screen
+			assert phone.reads(second) == "no se ha podido", phone.screen
+	finally:
+		undo()
+
+
+def test_a_second_tap_on_a_button_already_pressed_does_nothing():
+	"""
+	The message used to be gone by then. Painted over instead, the second
+	"start" covered the notice of the first, and found nothing to announce.
+	"""
+	started = []
+	monitor, undo = _events({"start_container": lambda **kw: started.append(1) or monitor._handle_event(_event("start"))})
+	original = (dcb.name_by_reference, dcb.locate_container_on_host)
+	dcb.name_by_reference = lambda ref, since: ("nginx", None)
+	dcb.locate_container_on_host = lambda host_id, name: ("abc12", None)
+	data = f"run|{dcb.make_ref(HOST, 'abc12')}"
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.send_message(message="info", reply_markup=_keyboard([("iniciar", data)], [("x", "cerrar")]))
+			dcb.clear_reply_context()
+			menu = phone.last
+			# Sent before the app showed the change: Telegram hands over the
+			# message as it was, or as it is by now.
+			as_it_was = phone.call(data, menu)
+			phone.press(data)
+			notice = phone.reads()
+			for second in (as_it_was, phone.call(data, menu)):
+				dcb.button_controller(second)
+			time.sleep(0.3)
+			assert started == [1] and phone.reads(menu) == notice, (started, phone.screen)
+	finally:
+		undo()
+		dcb.name_by_reference, dcb.locate_container_on_host = original
+
+
+def test_run_now_goes_on_in_the_message_of_the_task():
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	monitor, undo = _events({"restart_container": lambda **kw: None,
+							"execute_command": lambda **kw: time.sleep(0.1) or ("salida", 0)})
+	original = schedules.scheduler._container
+	schedules.scheduler._container = lambda task: dcb.make_ref(HOST, "abc12")
+	try:
+		for fields in ({"action": "restart"}, {"action": "exec", "command": "ls", "show_output": True}):
+			task = dcb.schedule_manager.add(dict({"name": "t", "cron": "@daily", "container": "nginx", "host": HOST}, **fields))
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				schedules.send_task(task)
+				dcb.clear_reply_context()
+				screen = phone.last
+				phone.press(f"schedRun|{task['id']}")
+				time.sleep(0.3)
+				assert f"schedRun|{task['id']}" in phone.data(screen), (fields, phone.log)
+				# What the command printed is a message of its own, below.
+				assert len(phone.screen) == (2 if fields["action"] == "exec" else 1), phone.screen
+			dcb.schedule_manager.delete(task["id"])
+	finally:
+		schedules.scheduler._container = original
+		undo()
+		tb._restore_hosts()
+
+
+def test_what_a_task_says_is_never_painted_on_another_message():
+	"""On its cron or with Run now, each run leaves messages of its own, with their time."""
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	monitor = dcb.DockerEventMonitor(HOST)
+	container = tb._container("nginx", "running")
+	container.start.side_effect = lambda: monitor._handle_event(_event("start"))
+	container.stop.side_effect = lambda **kw: [monitor._handle_event(_event(step)) for step in ("kill", "die")]
+	container.restart.side_effect = lambda **kw: [monitor._handle_event(_event(step)) for step in ("kill", "die", "start")]
+	owner = dcb.manager(HOST)
+	owner.client.containers.get = lambda container_id: container
+	original = (schedules.scheduler._container, dcb.is_muted, dcb.TELEGRAM_GROUP, dcb.action_lines.GRACE_SECONDS,
+				dcb.DockerManager.prune_images, dcb.DockerManager.execute_command)
+	schedules.scheduler._container = lambda task: dcb.make_ref(HOST, "abc12")
+	dcb.is_muted, dcb.TELEGRAM_GROUP, dcb.action_lines.GRACE_SECONDS = (lambda: False), str(ADMIN), 0.1
+	dcb.DockerManager.prune_images = lambda self: ("limpio", "", True)
+	dcb.DockerManager.execute_command = lambda self, **kw: ("salida", 0)
+	tasks = {"run": ({}, text("started_container", "nginx")), "stop": ({}, text("stopped_container", "nginx")),
+			"restart": ({}, text("restarted_container", "nginx")), "exec": ({"command": "ls", "show_output": True}, "salida"),
+			"prune": ({"prune_type": "images", "show_output": True}, "limpio")}
+	try:
+		for action, (fields, says) in tasks.items():
+			where = {} if action == "prune" else {"container": "nginx"}
+			task = dcb.schedule_manager.add(dict({"name": action, "cron": "@daily", "action": action, "host": HOST}, **where, **fields))
+			for by_hand in (False, True):
+				with Phone() as phone:
+					dcb.set_reply_context(ADMIN)
+					schedules.send_task(task)
+					dcb.clear_reply_context()
+					screen = phone.last
+					if by_hand:
+						phone.press(f"schedRun|{task['id']}")
+					else:
+						schedules.scheduler.run_task(task)
+					time.sleep(0.3)
+					left = [message_id for message_id in sorted(phone.screen) if message_id != screen]
+					assert len(left) == 1 and plain(says) in phone.reads(left[0]), (action, by_hand, phone.sounds())
+					assert ("edit", left[0]) not in phone.log and f"schedRun|{task['id']}" in phone.data(screen), (action, by_hand, phone.log)
+			dcb.schedule_manager.delete(task["id"])
+	finally:
+		(schedules.scheduler._container, dcb.is_muted, dcb.TELEGRAM_GROUP, dcb.action_lines.GRACE_SECONDS,
+			dcb.DockerManager.prune_images, dcb.DockerManager.execute_command) = original
+		tb._restore_hosts()
+
+
+def test_back_from_update_all_ticks_nothing():
+	"""It showed the list unticked with everything still counted: ticking one left the others to be updated."""
+	pairs = [[dcb.make_ref(HOST, ref), name] for ref, name in (("abc12", "nginx"), ("def34", "plex"), ("aaa56", "db"))]
+	original = (dcb.name_by_reference, dcb.locate_container_on_host)
+	dcb.name_by_reference = lambda ref, since: (dict(pairs)[ref], None)
+	dcb.locate_container_on_host = lambda host_id, name: (next(dcb.ref_id(r) for r, n in pairs if n == name), None)
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.send_update_list(pairs)
+			dcb.clear_reply_context()
+			phone.press(f"toggleUpdate|{pairs[2][0]}")
+			phone.press(next(data for data in phone.data() if data.startswith("updateEverything|")))
+			phone.press(dcb.PREVIOUS_SCREEN)
+			assert "✅ db" in phone.labels() and "➕ plex" in phone.labels(), phone.labels()
+			phone.press(f"toggleUpdate|{pairs[0][0]}")
+			assert [label for label in phone.labels() if label.startswith("✅")] == ["✅ nginx", "✅ db"], phone.labels()
+	finally:
+		dcb.name_by_reference, dcb.locate_container_on_host = original
+
+
+def test_a_long_list_of_ports_from_start_reads_from_top_to_bottom():
+	"""Its last piece, the one with the buttons, was painted on the menu, above the first."""
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	original = (dcb.DockerManager.list_containers, dcb.port_manager.get_container_ports)
+	dcb.DockerManager.list_containers = lambda self, comando="", **kw: [
+		tb._container(f"contenedor-{number}", "running") for number in range(150)]
+	dcb.port_manager.get_container_ports = lambda container: ([("8000", "80/tcp")], False)
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.send_start_menu()
+			dcb.clear_reply_context()
+			phone.press(f"startCategory|{dcb.start_origin_for('ports')}")
+			phone.press("startCommand|ports")
+			first, *_rest, last = sorted(phone.screen)
+			assert plain(text("ports_list_header")) in phone.reads(first), phone.reads(first)[:80]
+			assert "cerrar" in phone.data(last) and not phone.data(first), phone.data(last)
+	finally:
+		dcb.DockerManager.list_containers, dcb.port_manager.get_container_ports = original
+		tb._restore_hosts()
+
+
+def test_a_second_tap_on_back_keeps_the_screen():
+	"""It found nothing kept to go back to any more, and closed what had just been restored."""
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.send_settings_menu()
+		dcb.clear_reply_context()
+		menu, main = phone.last, phone.data()
+		phone.press("settingsAskChannel")
+		twice = phone.call("cancelTextInput", menu)
+		phone.press("cancelTextInput")
+		dcb.button_controller(twice)
+		assert phone.data(menu) == main, phone.screen
+
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.send_prune_menu()
+			dcb.clear_reply_context()
+			menu, first = phone.last, phone.data()
+			phone.press(f"prune|confirmPruneImages|{HOST}")
+			twice = phone.call(dcb.PREVIOUS_SCREEN, menu)
+			phone.press(dcb.PREVIOUS_SCREEN)
+			for second in (twice, phone.call(dcb.PREVIOUS_SCREEN, menu)):
+				dcb.button_controller(second)
+				assert phone.data(menu) == first, phone.screen
+	finally:
+		tb._restore_hosts()
+
+
+def test_a_second_tap_on_a_schedule_question_does_not_answer_the_next():
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			schedules.send_menu()
+			dcb.clear_reply_context()
+			phone.press("schedAdd")
+			phone.type("tarea")
+			phone.type("@daily")
+			phone.press("schedAnswer|prune")
+			assert schedules.load_state(ADMIN)["asking"] == "prune_type"
+			twice = phone.call("schedBack", phone.last)
+			phone.press("schedBack")
+			dcb.button_controller(twice)
+			state = schedules.load_state(ADMIN)
+			assert state["asking"] == "action" and "cron" in state["task"], state
+			phone.press("schedCancel")
+	finally:
+		tb._restore_hosts()
+
+
+def test_a_question_that_deletes_is_not_confirmed_by_a_double_tap():
+	"""It is painted where the list was: the second tap on a name fell on its "yes"."""
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	ran = []
+	undo = _prune_answers(("liberado", "", True))
+	try:
+		with Phone() as phone:
+			dcb.READING_SECONDS = 0.3
+			dcb.manager(HOST).prune_images.side_effect = lambda: ran.append(1) or ("liberado", "", True)
+			dcb.set_reply_context(ADMIN)
+			dcb.send_prune_menu()
+			dcb.clear_reply_context()
+			phone.press(f"prune|confirmPruneImages|{HOST}")
+			phone.press(f"prune|pruneImages|{HOST}")
+			assert ran == [] and f"prune|pruneImages|{HOST}" in phone.data(), "sin tiempo de leerlo"
+			time.sleep(0.35)
+			dcb._left_messages.clear()
+			phone.press(f"prune|pruneImages|{HOST}")
+			assert ran == [1] and phone.reads() == "liberado", phone.reads()
+	finally:
+		undo()
+		tb._restore_hosts()
+
+
+def _restarting(restart, status="running"):
+	"""_events for a container that `restart(monitor)` restarts, through the real DockerManager."""
+	# One whose events never came waits for them a while longer.
+	dcb.own_restarts._restarts.clear()
+	container = tb._container("nginx", status)
+	container.restart.side_effect = lambda **kw: restart(monitor)
+	reached = MagicMock(host_id=HOST)
+	reached.client.containers.get.return_value = container
+	real = dcb.DockerManager.restart_container
+	monitor, undo = _events({"restart_container": lambda **kw: real(reached, **kw)})
+	return monitor, container, undo
+
+
+def _restart(phone, later=()):
+	dcb.set_reply_context(ADMIN)
+	dcb.restart(dcb.make_ref(HOST, "abc12"), "nginx")
+	dcb.clear_reply_context()
+	for event in later:
+		event()
+	time.sleep(0.3)
+	return [phone.reads(message_id) for message_id in sorted(phone.screen)]
+
+
+def test_a_restart_is_told_once():
+	"""Docker tells it as a stop and a start, and that was two messages for one thing."""
+	restarted = plain(text("restarted_container", "nginx"))
+	steps = ("kill", "die", "start")
+	for events_come in ("during", "after"):
+		monitor, container, undo = _restarting(
+			lambda monitor: [monitor._handle_event(_event(step)) for step in steps] if events_come == "during" else None)
+		try:
+			later = [lambda step=step: monitor._handle_event(_event(step)) for step in steps] if events_come == "after" else ()
+			for muted in (False, True):
+				dcb.is_muted = lambda: muted
+				with Phone() as phone:
+					assert _restart(phone, later) == [restarted], (events_come, muted, phone.log)
+					assert [kind for kind, _ in phone.log] == ["send", "edit"], phone.log
+			# To a channel, the line where it was asked for goes.
+			dcb.is_muted = lambda: False
+			dcb.TELEGRAM_GROUP = "-100"
+			with Phone() as phone:
+				assert _restart(phone, later) == [restarted], (events_come, phone.log)
+				assert sorted(kind for kind, _ in phone.log) == ["delete", "send", "send"], phone.log
+			# And one the bot did not do is told as it always was.
+			with Phone() as phone:
+				for step in steps:
+					monitor._handle_event(_event(step))
+				assert [phone.reads(message_id) for message_id in sorted(phone.screen)] == [
+					plain(text("stopped_container", "nginx")), plain(text("started_container", "nginx"))], phone.screen
+		finally:
+			undo()
+
+
+def test_a_restart_gives_the_container_the_time_to_stop_it_asked_for():
+	"""The SDK says ten seconds when it is not told, and Docker kills it then."""
+	monitor, container, undo = _restarting(lambda monitor: None)
+	container.attrs["Config"]["StopTimeout"] = 60
+	try:
+		with Phone() as phone:
+			_restart(phone)
+		container.restart.assert_called_once_with(timeout=60)
+	finally:
+		undo()
+
+
+def test_a_restart_that_does_not_come_back_says_it_stopped():
+	stopped = plain(text("stopped_container", "nginx"))
+	failed = plain(text("error_restarting_container", "nginx"))
+
+	def fails(before):
+		def restart(monitor):
+			for step in before:
+				monitor._handle_event(_event(step))
+			raise RuntimeError("port is already allocated")
+		return restart
+	for before, after in ((("kill", "die"), ()), ((), ("kill", "die"))):
+		monitor, container, undo = _restarting(fails(before))
+		try:
+			with Phone() as phone:
+				said = _restart(phone, [lambda step=step: monitor._handle_event(_event(step)) for step in after])
+				assert sorted(said) == sorted([stopped, failed]), (before, said)
+		finally:
+			undo()
+	# Nothing had stopped: only that it could not.
+	monitor, container, undo = _restarting(fails(()))
+	try:
+		with Phone() as phone:
+			assert _restart(phone) == [failed], phone.screen
+	finally:
+		undo()
+
+
+def test_what_happens_after_a_restart_is_still_news():
+	"""Only its own stop and start are left out, whether it was running before or not."""
+	crash = _event("die")
+	crash["Actor"]["Attributes"]["exitCode"] = "1"
+	for steps in (("kill", "die", "start"), ("start",)):
+		def restart(monitor):
+			for step in steps:
+				monitor._handle_event(_event(step))
+			# On its feet for an instant, before the call is even back.
+			monitor.restart_loops._killed.clear()
+			monitor._handle_event(crash)
+		monitor, container, undo = _restarting(restart)
+		monitor._last_logs = lambda container_id: None
+		try:
+			with Phone() as phone:
+				said = _restart(phone)
+				assert said == [plain(text("restarted_container", "nginx")), CRASHED], (steps, said)
+		finally:
+			undo()
+
+
+def test_a_project_that_restarts_says_it_once_for_each_container():
+	"""One that was not running just starts, and the monitor says so."""
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	monitor = dcb.DockerEventMonitor(HOST)
+
+	def event(name, action):
+		happened = _event(action)
+		happened["Actor"]["Attributes"]["name"] = name
+		monitor._handle_event(happened)
+	web, db, job = tb._container("web", "running"), tb._container("db", "running"), tb._container("job", "exited")
+	for container in (web, db):
+		container.stop.side_effect = lambda name=container.name, **kw: (event(name, "kill"), event(name, "die"))
+	for container in (web, db, job):
+		container.start.side_effect = lambda name=container.name: event(name, "start")
+	db.start.side_effect = RuntimeError("no space left on device")
+	owner = dcb.manager(HOST)
+	original = (owner.get_project_info, dcb.is_muted, dcb.TELEGRAM_GROUP)
+	owner.get_project_info = lambda name: MagicMock(containers=[web, db, job])
+	owner.compose_manager.sort_containers_by_dependencies, sort = (
+		lambda containers: list(containers)), owner.compose_manager.sort_containers_by_dependencies
+	dcb.TELEGRAM_GROUP = str(ADMIN)
+	try:
+		for muted in (False, True):
+			dcb.is_muted = lambda: muted
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				dcb.restart_compose_project("tienda", HOST)
+				dcb.clear_reply_context()
+				said = [phone.reads(message_id) for message_id in sorted(phone.screen)]
+				error = plain(text("error_starting_service", "db"))
+				expected = [plain(text("restarted_container", "web")), error, plain(text("stopped_container", "db")),
+							plain(text("started_container", "job")),
+							plain(text("project_restarted_success", "tienda").replace("✅", "⚠️") + text("project_except", "db"))]
+				assert len(said) == (2 if muted else 5), said
+				if not muted:
+					assert [line.split(" · ")[0] for line in said] == expected, said
+	finally:
+		owner.get_project_info, dcb.is_muted, dcb.TELEGRAM_GROUP = original
+		owner.compose_manager.sort_containers_by_dependencies = sort
+		tb._restore_hosts()
+
+
+def test_the_result_of_a_project_goes_after_the_notices_of_its_containers():
+	"""It sums them up: painted on the line above them it read as if they came later."""
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		started = dcb._start_progress("deteniendo")
+		dcb.send_message(message="web se ha detenido")
+		dcb._finish_progress(started, "proyecto detenido")
+		assert [phone.reads(message_id) for message_id in sorted(phone.screen)] == ["web se ha detenido", "proyecto detenido"]
+		# With nothing in between, on its line.
+		started = dcb._start_progress("arrancando")
+		dcb._finish_progress(started, "proyecto arrancado")
+		dcb.clear_reply_context()
+		assert phone.log[-1] == ("edit", started[0].message_id), phone.log
+
+
+def test_a_list_in_several_messages_is_not_split_around_others():
+	long = "\n".join(f"linea {number} " + "x" * 60 for number in range(120))
+	for between in (False, True):
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			left = dcb.send_message(message="menú").message_id
+			if between:
+				dcb.send_message(message="un aviso")
+			dcb.leave_message(left)
+			dcb.send_split_message(long, reply_markup=_keyboard([("x", "cerrar")]))
+			dcb.drop_vacant_message()
+			dcb.clear_reply_context()
+			order = [phone.reads(message_id)[:8] for message_id in sorted(phone.screen)]
+			assert order[0].startswith("un aviso" if between else "linea 0"), order
+			assert (left in phone.screen) is not between, order
+
+
+def test_closing_a_command_to_confirm_forgets_it():
+	"""It waits on disk, and may carry a password."""
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.confirm_execute_command(dcb.make_ref(HOST, "abc12"), "nginx", "mysql -psecreto")
+		dcb.clear_reply_context()
+		command_id = next(data for data in phone.data() if data.startswith("exec|")).split("|")[-1]
+		assert dcb.load_command_cache(command_id)
+		phone.press("cerrar")
+		assert dcb.load_command_cache(command_id) is None and not phone.screen
+
+
+def test_what_is_asked_for_makes_no_sound_and_what_nobody_waits_for_does():
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.send_message(message="lo que has pedido", reply_markup=_keyboard([("cerrar", "cerrar")]))
+		dcb.send_message(message="y sin botones")
+		dcb.send_failure("pero esto ha fallado")
+		dcb.send_message(message="como antes")
+		dcb.clear_reply_context()
+		dcb.send_message(message="hay una actualización")
+		assert phone.sounds() == [("lo que has pedido", False), ("y sin botones", False), ("pero esto ha fallado", True),
+									("como antes", False), ("hay una actualización", True)], phone.sounds()
+
+
+def test_a_container_makes_a_sound_only_when_something_is_wrong():
+	monitor, undo = _events({})
+	monitor._last_logs = monitor._last_health_output = lambda container_id: None
+
+	def event(action, code="0"):
+		happened = _event(action)
+		happened["Actor"]["Attributes"]["exitCode"] = code
+		return happened
+	said = lambda key, *values: plain(text(key, "nginx", *values))
+	try:
+		for happens, expected in (
+				((event("start"),), [(said("started_container"), False)]),
+				((event("kill"), event("die", "143")), [(said("stopped_container"), False)]),
+				((event("die"),), [(said("container_finished"), False)]),
+				((event("die", "1"),), [(CRASHED, True)]),
+				((event("oom"), event("die", "137")), [(said("container_oom"), True)]),
+				((event("health_status: unhealthy"), event("health_status: healthy")),
+					[(said("container_unhealthy"), True), (said("container_healthy_again"), True)])):
+			monitor.restart_loops._killed.clear()
+			monitor.restart_loops._stops.clear()
+			with Phone() as phone:
+				for one in happens:
+					monitor._handle_event(one)
+				assert phone.sounds() == expected, (phone.sounds(), expected)
+		# Falling over and over: the loop is told, with a sound.
+		with Phone() as phone:
+			for _ in range(3):
+				monitor._handle_event(event("die", "1"))
+			assert phone.sounds()[-1] == (said("restart_loop"), True), phone.sounds()
+	finally:
+		for timer in monitor.restart_loops._looping.values():
+			timer.cancel()
+		undo()
+
+
+def test_an_action_that_fails_makes_a_sound_and_leaves_no_line():
+	"""An edit cannot make one. Refusing to touch the bot is an answer, and goes on its line."""
+	refused = dcb.get_text("error_can_not_do_that")
+	for result, expected in (("no se ha podido", [("no se ha podido", True)]), (refused, [(plain(refused), False)])):
+		monitor, undo = _events({"stop_container": lambda **kw: result})
+		try:
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				dcb.stop(dcb.make_ref(HOST, "abc12"), "nginx")
+				dcb.clear_reply_context()
+				assert phone.sounds() == expected, phone.sounds()
+		finally:
+			undo()
+
+
+def test_a_crash_while_it_is_being_stopped_makes_a_sound():
+	"""It took the line of the stop, and an edit is not heard."""
+	crash = _event("die")
+	crash["Actor"]["Attributes"]["exitCode"] = "1"
+	monitor, undo = _events({"stop_container": lambda **kw: monitor._handle_event(crash)})
+	monitor._last_logs = lambda container_id: None
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.stop(dcb.make_ref(HOST, "abc12"), "nginx")
+			dcb.clear_reply_context()
+			time.sleep(0.3)
+			assert phone.sounds() == [(CRASHED, True)], phone.sounds()
+	finally:
+		undo()
+
+
+def test_a_scheduled_action_is_heard_only_if_it_fails():
+	"""Its line made a sound every time, and was deleted at once."""
+	for fails in (False, True):
+		def restart(monitor):
+			if fails:
+				raise RuntimeError("no space left on device")
+		monitor, container, undo = _restarting(restart)
+		try:
+			with Phone() as phone:
+				dcb.restart(dcb.make_ref(HOST, "abc12"), "nginx", from_schedule=True)
+				time.sleep(0.3)
+				key = "error_restarting_container" if fails else "restarted_container"
+				assert phone.sounds() == [(plain(text(key, "nginx")), fails)], phone.sounds()
+				assert [rang for rang in phone.rang.values()].count(True) == int(fails), phone.rang
+		finally:
+			undo()
+
+
+def test_a_command_is_heard_only_if_it_fails():
+	original = dcb.manager_for
+	owner = MagicMock()
+	dcb.manager_for = lambda ref: owner
+	try:
+		for result, rings in ((("hola", 0), False), (("no existe", 127), True), (("hola", None), False), (RuntimeError("cortado"), True)):
+			owner.execute_command.side_effect = [result]
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				asked = dcb.send_message(message="¿seguro?", reply_markup=_keyboard([("sí", "x")])).message_id
+				dcb.leave_message(asked)
+				dcb.execute_command(dcb.make_ref(HOST, "abc12"), "nginx", "echo hola")
+				dcb.drop_vacant_message()
+				dcb.clear_reply_context()
+				time.sleep(0.2)
+				assert [rang for _, rang in phone.sounds()] == [rings], (result, phone.sounds())
+				assert (asked in phone.screen) is not rings, phone.log
+			# Nobody is waiting for a scheduled one: its output is heard, as ever.
+			owner.execute_command.side_effect = [result]
+			with Phone() as phone:
+				dcb.execute_command(dcb.make_ref(HOST, "abc12"), "nginx", "echo hola", True, wait=False)
+				time.sleep(0.2)
+				assert [rang for _, rang in phone.sounds()] == [True], (result, phone.sounds())
+	finally:
+		dcb.manager_for = original
+
+
+def test_an_update_is_heard_only_if_it_fails():
+	original = {name: getattr(dcb, name) for name in ("perform_container_update", "runs_latest_image", "is_own_container", "auto_update_offer")}
+	dcb.runs_latest_image = lambda ref, name: False
+	dcb.is_own_container = lambda *a: False
+	dcb.auto_update_offer = lambda ref, name: None
+	try:
+		for ok in (True, False):
+			dcb.perform_container_update = lambda *a, **kw: dcb.UpdateOutcome(ok, "")
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				dcb.update_container(dcb.make_ref(HOST, "abc12"), "nginx")
+				dcb.clear_reply_context()
+				assert [rang for _, rang in phone.sounds()] == [not ok], phone.sounds()
+				assert [kind for kind, _ in phone.log] == ["send", "delete", "send"], phone.log
+			# On its own nobody asked: the result is heard, and only that.
+			with Phone() as phone:
+				dcb.update_containers([(dcb.make_ref(HOST, "abc12"), "nginx")], send=dcb.auto_update_send, report_up_to_date=False)
+				assert [rang for _, rang in phone.sounds()] == [True] and sum(phone.rang.values()) == 1, (phone.sounds(), phone.rang)
+	finally:
+		for name, value in original.items():
+			setattr(dcb, name, value)
+
+
+def test_the_result_of_an_update_is_a_message_of_its_own():
+	"""Painted on the notice it was pressed on, it had the time of that one, days before."""
+	original = {name: getattr(dcb, name) for name in ("perform_container_update", "runs_latest_image", "is_own_container", "auto_update_offer")}
+	dcb.runs_latest_image = lambda ref, name: False
+	dcb.is_own_container = lambda *a: False
+	dcb.auto_update_offer = lambda ref, name: _keyboard([("siempre", "autoUpdateOffer|h_local:abc12")])
+	ref = dcb.make_ref(HOST, "abc12")
+	try:
+		for old in (False, True):
+			with Phone() as phone:
+				seen = []
+				dcb.perform_container_update = lambda *a, **kw: seen.append(phone.reads()) or dcb.UpdateOutcome(True, "")
+				dcb.send_message(message="hay una nueva", reply_markup=_keyboard([("actualizar", f"confirmUpdate|{ref}")]))
+				notice = phone.last
+				if old:
+					phone.old.add(notice)
+				# The question on the notice, and the progress on the question.
+				dcb.set_reply_context(ADMIN)
+				dcb.note_pressed_message(phone.call(f"confirmUpdate|{ref}", notice).message)
+				dcb.leave_message(notice)
+				dcb.send_message(message="¿seguro?", reply_markup=dcb.create_confirm_keyboard(f"update|{ref}"))
+				dcb.leave_message(notice)
+				dcb.update_container(ref, "nginx")
+				dcb.clear_reply_context()
+				assert seen == [plain(text("updating", "nginx"))], seen
+				assert phone.last > notice and phone.reads() == plain(text("updated_one") + " nginx"), phone.screen
+				assert phone.data() == ["autoUpdateOffer|h_local:abc12"], phone.data()
+				# The notice goes, or stays as it was when Telegram keeps it.
+				assert (notice in phone.screen) is old, phone.screen
+				if old:
+					assert phone.reads(notice) == "hay una nueva" and phone.data(notice) == [], phone.screen
+	finally:
+		for name, value in original.items():
+			setattr(dcb, name, value)
+
+
+class _Fleet:
+	"""Two hosts with a project and a container of its own each; `down` holds the ones that stopped answering."""
+
+	def __enter__(self):
+		tb._with_hosts(tb.HOST_FIXTURE, unreachable=())
+		self.down, self._original = set(), (dcb.DockerManager.list_containers, dcb.DockerManager.get_project_info)
+		containers = []
+		for name, project in (("web", "tienda"), ("db", "tienda"), ("solo", None)):
+			container = tb._container(name, "running")
+			container.labels = {"com.docker.compose.project": project, "com.docker.compose.service": name} if project else {}
+			containers.append(container)
+
+		def list_containers(owner, comando="", **kw):
+			if owner.host_id in self.down:
+				raise RuntimeError("no route to host")
+			return list(containers)
+		dcb.DockerManager.list_containers = list_containers
+		dcb.DockerManager.get_project_info = lambda owner, name: ComposeProjectInfo(name, containers[:2])
+		return self
+
+	def __exit__(self, *exc):
+		dcb.DockerManager.list_containers, dcb.DockerManager.get_project_info = self._original
+		tb._restore_hosts()
+
+
+OUT = [dcb.PREVIOUS_SCREEN, "cerrar"]
+
+
+def test_a_host_that_stops_answering_leaves_a_way_back():
+	"""Its answer took the place of the menu, with no button to go back or to close it."""
+	silent = plain(text("host_unreachable", "nas", "no route to host"))
+	ways = [(lambda action=action: dcb.send_picker(action), f"pickHost|{action}|h_nas") for action in dcb.PICKER_ACTIONS if action != "Run"]
+	ways.append((dcb.send_ports_menu, "portsHost|h_nas"))
+	for send, data in ways:
+		for from_start in (False, True):
+			with _Fleet() as fleet, Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				if from_start:
+					dcb.hand_over_start_menu(ADMIN, "containers")
+				send()
+				dcb.clear_reply_context()
+				hosts = phone.data()
+				assert data in hosts, (data, hosts)
+				fleet.down.add("h_nas")
+				phone.press(data)
+				assert phone.reads() == silent and phone.data() == OUT, (data, phone.reads(), phone.data())
+				# Back to the choice of host, and to the one that answers again.
+				phone.press(dcb.PREVIOUS_SCREEN)
+				assert phone.data() == hosts and len(phone.screen) == 1, (data, phone.data())
+				fleet.down.clear()
+				phone.press(data)
+				assert phone.reads() != silent and "cerrar" in phone.data(), (data, phone.reads())
+
+
+def test_back_from_a_project_whose_host_is_down_says_so():
+	"""It did nothing at all: the press was answered, and the project stayed on screen."""
+	for action in ("Info", "Stop"):
+		with _Fleet() as fleet, Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.send_picker(action)
+			dcb.clear_reply_context()
+			phone.press(f"pickHost|{action}|h_nas")
+			level1 = phone.data()
+			phone.press(next(data for data in level1 if data.startswith(f"enter{action}Project|")))
+			project = phone.data()
+			fleet.down.add("h_nas")
+			phone.press(f"backTo{action}Level1")
+			assert "nas" in phone.reads() and phone.data() == OUT, (action, phone.reads(), phone.data())
+			phone.press(dcb.PREVIOUS_SCREEN)
+			assert phone.data() == project, (action, phone.data())
+
+
+def test_the_containers_of_a_silent_host_in_settings_have_a_way_back():
+	with _Fleet() as fleet, Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.send_settings_menu(screen="updates")
+		dcb.clear_reply_context()
+		phone.press(next(data for data in phone.data() if data.startswith("settingsContainers")))
+		hosts = phone.data()
+		fleet.down.add("h_nas")
+		phone.press(next(data for data in hosts if "h_nas" in data))
+		assert "nas" in phone.reads() and phone.data() == OUT, (phone.reads(), phone.data())
+		phone.press(dcb.PREVIOUS_SCREEN)
+		assert phone.data() == hosts, phone.data()
+
+
+def test_a_port_asked_for_goes_back_to_the_ports():
+	original = dcb.port_manager.check_port_availability
+	dcb.port_manager.check_port_availability = lambda port, manager=None: (True, "ports_available", None)
+	back = ["portsHost|h_nas", "cerrar"]
+	try:
+		with _Fleet(), Phone() as phone:
+			for typed in ("8080", "99999", "ocho"):
+				dcb.set_reply_context(ADMIN)
+				dcb.show_container_ports("h_nas")
+				dcb.clear_reply_context()
+				phone.press("checkPort|h_nas", phone.last)
+				phone.type(typed)
+				assert phone.data() == back, (typed, phone.reads(), phone.data())
+			dcb.set_reply_context(ADMIN)
+			dcb.show_container_ports("h_nas")
+			dcb.clear_reply_context()
+	finally:
+		dcb.port_manager.check_port_availability = original
+
+
+def test_a_failure_shows_what_the_log_says_of_it():
+	"""It said to look in the bot's log, which is not in the chat."""
+	reason = 'Conflict ("driver failed programming external connectivity: port is <already> allocated")'
+	container = tb._container("web", "exited")
+	container.start.side_effect = RuntimeError(reason)
+	reached = MagicMock(host_id=HOST)
+	reached.client.containers.get.return_value = container
+	real = dcb.DockerManager.start_container
+	_monitor, undo = _events({"start_container": lambda **kw: real(reached, **kw)})
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			# What this thread logged before is about something else.
+			dcb.error("otra cosa")
+			dcb.forget_failures()
+			for _ in range(2):
+				dcb.run(dcb.make_ref(HOST, "abc12"), "web")
+			dcb.clear_reply_context()
+			for message_id in phone.screen:
+				title, unfolds = phone.screen[message_id]["blocks"]
+				assert title["type"] == "heading" and unfolds["type"] == "details", phone.screen
+				log = html.unescape(buttons._blocks_text(unfolds))
+				assert log.count(reason) == 1 and "otra cosa" not in log, log
+	finally:
+		undo()
+
+
+def test_starting_a_paused_container_resumes_it():
+	"""Docker refuses to start one, and tells no start when it goes on: the bot says it."""
+	resumed = plain(text("resumed_container", "nginx"))
+	container = tb._container("nginx", "paused")
+	container.start.side_effect = RuntimeError("cannot start a paused container, try unpause instead")
+	reached = MagicMock(host_id=HOST)
+	reached.client.containers.get.return_value = container
+	real = dcb.DockerManager.start_container
+	_monitor, undo = _events({"start_container": lambda **kw: real(reached, **kw)})
+	try:
+		for muted in (False, True):
+			dcb.is_muted = lambda: muted
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				assert dcb.run(dcb.make_ref(HOST, "abc12"), "nginx") is None
+				dcb.clear_reply_context()
+				time.sleep(0.3)
+				assert phone.sounds() == [(resumed, False)], (muted, phone.sounds())
+				assert [kind for kind, _ in phone.log] == ["send", "edit"], phone.log
+			# From a task, only where the notifications go, and not while muted.
+			with Phone() as phone:
+				assert dcb.run(dcb.make_ref(HOST, "abc12"), "nginx", from_schedule=True) is None
+				assert phone.sounds() == ([] if muted else [(resumed, False)]), (muted, phone.sounds())
+		assert container.unpause.call_count == 4 and not container.start.called
+	finally:
+		undo()
+
+
+def test_starting_a_project_resumes_what_is_paused_in_it():
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	web, db = tb._container("web", "paused"), tb._container("db", "exited")
+	owner = dcb.manager(HOST)
+	original = owner.get_project_info, owner.compose_manager.sort_containers_by_dependencies, dcb.TELEGRAM_GROUP
+	owner.get_project_info = lambda name: MagicMock(containers=[web, db])
+	owner.compose_manager.sort_containers_by_dependencies = lambda containers: list(containers)
+	dcb.TELEGRAM_GROUP = str(ADMIN)
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.run_compose_project("tienda", HOST)
+			dcb.clear_reply_context()
+			assert [said for said, _ in phone.sounds()] == [
+				plain(text("resumed_container", "web")), plain(text("project_started_success", "tienda"))], phone.sounds()
+		web.unpause.assert_called_once_with()
+		db.start.assert_called_once_with()
+		assert not web.start.called and not db.unpause.called
+	finally:
+		owner.get_project_info, owner.compose_manager.sort_containers_by_dependencies, dcb.TELEGRAM_GROUP = original
+		tb._restore_hosts()
+
+
+def test_a_batch_says_why_each_one_failed():
+	original = {name: getattr(dcb, name) for name in ("perform_container_update", "runs_latest_image", "is_own_container")}
+	dcb.runs_latest_image = lambda ref, name: False
+	dcb.is_own_container = lambda *a: False
+
+	def update(ref, name, **kw):
+		if name == "web":
+			return dcb.UpdateOutcome(True, "")
+		if name == "vpn":
+			return dcb.UpdateOutcome(False, text("error_update_bot_shares_namespace", name))
+		dcb.error(f"Could not update container {name}: no space left on device")
+		return dcb.UpdateOutcome(False, dcb.failure_text("error_updating_container", name))
+	dcb.perform_container_update = update
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.update_containers([(dcb.make_ref(HOST, "abc12"), name) for name in ("web", "db", "vpn")])
+			dcb.clear_reply_context()
+			unfolds = {plain(buttons._text_html(block["summary"])): plain(buttons._blocks_text(block))
+						for block in phone.screen[phone.last]["blocks"] if block["type"] == "details"}
+			assert set(unfolds) == {"📄 db", "📄 vpn"}, unfolds
+			assert "no space left on device" in unfolds["📄 db"], unfolds
+			assert unfolds["📄 vpn"] == plain(text("error_update_bot_shares_namespace", "vpn").split("\n", 1)[1]), unfolds
+	finally:
+		for name, value in original.items():
+			setattr(dcb, name, value)
+
+
+def test_a_result_in_a_line_has_no_title():
+	"""Its host under it looked like a footnote."""
+	monitor, undo = _events({})
+	try:
+		with Phone() as phone:
+			monitor._handle_event(_event("start"))
+			assert phone.screen[phone.last]["text"] == text("started_container", "nginx"), phone.screen
+	finally:
+		undo()
+
+
+MUTED = plain(text("muted", "\0")).split("\0")[0]
+
+
+def test_mute_says_until_when_and_gives_the_sound_back():
+	"""It took typing a 0."""
+	commands = dcb.COMMAND_ACTIONS
+	try:
+		with Phone() as phone:
+			def ask():
+				dcb.set_reply_context(ADMIN)
+				commands["/mute"](user_id=ADMIN, chat_id=ADMIN)
+				dcb.clear_reply_context()
+			dcb.unmute()
+			ask()
+			assert plain(text("mute_ask_minutes")) == phone.reads() and "unmute" not in phone.data(), phone.reads()
+			phone.type("90")
+			assert dcb.is_muted() and phone.reads().startswith(MUTED) and 89 * 60 < dcb._mute_until() - time.time() <= 90 * 60, phone.reads()
+			ask()
+			assert "unmute" in phone.data() and phone.styles()[text("button_unmute")] == "success", phone.styles()
+			until = plain(text("mute_active", text("time_in", dcb.human_duration(89 * 60))))
+			assert until in phone.reads(), (until, phone.reads())
+			# Still a question: another number of minutes is an answer.
+			phone.type("30")
+			assert phone.reads().startswith(MUTED), phone.reads()
+			ask()
+			phone.press("unmute")
+			assert not dcb.is_muted() and phone.reads() == plain(text("unmuted")), phone.reads()
+			# And the question is over: what is typed now answers nothing.
+			phone.type("15")
+			assert not dcb.is_muted()
+	finally:
+		dcb.unmute()
+
+
+def test_the_three_values_of_a_container_have_a_color_each():
+	"""Telegram has no yellow: what is between on and off is blue."""
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	names = ("todo", "medio", "nada")
+	try:
+		store.set_container_update_mode(HOST, "todo", "auto")
+		store.set_container_update_mode(HOST, "nada", "ignore")
+		store.set_container_notification_level(HOST, "medio", "problems")
+		store.set_container_notification_level(HOST, "nada", "none")
+		for kind in ("updates", "notifications"):
+			data = {"host": HOST, "kind": kind, "page": 0, "several_hosts": False, "items": [[name, {}, "x"] for name in names]}
+			shown = [button for row in dcb.build_settings_containers_list(data)[1].keyboard for button in row][:3]
+			assert [button.style for button in shown] == ["success", "primary", "danger"], (kind, shown)
+			assert [button.text.split(" ")[-1] for button in shown] == list(names)
+	finally:
+		store.forget_host_containers(HOST)
+		tb._restore_hosts()
+
+
+def test_the_hosts_screen_says_what_each_one_has():
+	"""And asks nothing of a paused one, which would bring back the wait the pause was for."""
+	state, pinged = lambda key: plain(text(f"starting_host_{key}")), dcb.host_registry.status_snapshot
+	with _Fleet() as fleet:
+		dcb.host_registry.status_snapshot = lambda *a, **kw: {
+			host_id: (False, "no route to host") if host_id in fleet.down else answer for host_id, answer in pinged(*a, **kw).items()}
+		try:
+			for down, paused, nas in ((False, False, [state("up"), plain(text("containers_count", 3))]),
+									(True, False, [state("silent"), ""]), (True, True, [state("paused"), ""])):
+				fleet.down.clear()
+				fleet.down.update(["h_nas"] if down else [])
+				dcb.host_registry.set_paused("h_nas", paused)
+				with Phone() as phone:
+					dcb.set_reply_context(ADMIN)
+					dcb.send_settings_menu(screen="hosts")
+					dcb.clear_reply_context()
+					shown = next(block for block in phone.screen[phone.last]["blocks"] if block["type"] == "table")["cells"]
+					rows = [[plain(buttons._text_html(cell.get("text") or "")) for cell in row] for row in shown]
+					assert rows == [["casa", state("up"), plain(text("containers_count", 3))], ["nas"] + nas], (down, paused, rows)
+					assert not any(cell.get("is_header") for row in shown for cell in row), shown
+		finally:
+			dcb.host_registry.status_snapshot = pinged
+
+
+def test_a_project_does_not_say_it_went_well_when_it_did_not():
+	said = lambda failed, total: dcb.project_result("project_stopped_success", "me<dia", failed, total)
+	good = text("project_stopped_success", "me&lt;dia")
+	assert said({}, 3) == good and said([], 0) == good
+	assert said({"db": True}, 3) == good.replace("✅", "⚠️") + text("project_except", "<b>db</b>")
+	assert said({"db": True, "web": True}, 2) == text("project_all_failed", "me&lt;dia")
+
+
+def test_a_task_that_failed_shows_why_under_its_details():
+	"""Its last run said that the reason was in the bot's log."""
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	container = tb._container("nginx", "exited")
+	container.start.side_effect = RuntimeError("port is already <allocated>")
+	owner = dcb.manager(HOST)
+	owner.client.containers.get = lambda container_id: container
+	original = schedules.scheduler._container
+	schedules.scheduler._container = lambda task: dcb.make_ref(HOST, "abc12")
+	task = dcb.schedule_manager.add({"name": "t", "cron": "@daily", "action": "run", "container": "nginx", "host": HOST})
+	try:
+		for fails in (True, False):
+			container.start.side_effect = RuntimeError("port is already <allocated>") if fails else None
+			dcb.forget_failures()
+			schedules.scheduler.run_task(task)
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				schedules.send_task(task)
+				dcb.clear_reply_context()
+				unfolds = [plain(buttons._blocks_text(block)) for block in phone.screen[phone.last]["blocks"] if block["type"] == "details"]
+				assert len(unfolds) == fails and all("port is already <allocated>" in log for log in unfolds), unfolds
+				assert ("❌ " + text("schedule_reason_error") in phone.reads()) is fails, phone.reads()
+	finally:
+		schedules.scheduler._container = original
+		schedules.forget_run(task["id"])
+		dcb.schedule_manager.delete(task["id"])
+		tb._restore_hosts()
+
+
+def test_the_colors_of_a_list_are_explained():
+	for kind, texts in (("updates", ("button_updates_auto", "button_updates_notify", "button_updates_ignore")),
+						("notifications", ("button_notifications_all", "button_notifications_problems", "button_notifications_none"))):
+		legend = next(block for block in Rich(buttons.rich_html(dcb._settings_containers_header(kind))).blocks if block["type"] == "list")
+		said = [plain(buttons._text_html(item["blocks"][0]["text"])) for item in legend["items"]]
+		assert said == [f"{dot} {text(key)}" for dot, key in zip(("🟢", "🔵", "🔴"), texts)], said
+
+
+def test_a_button_that_copies_is_still_there_when_going_back():
+	"""It has nothing to tell the bot, so it is kept with what it copies."""
+	image = "ghcr.io/dgongut/algo:1.0"
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.send_message(message="info", reply_markup=dcb.info_markup("h_local:abc12", True, False, None, image=image))
+		dcb.clear_reply_context()
+		menu, shown = phone.last, phone.screen[phone.last]
+		copied = [button["copy_text"]["text"] for block in shown["blocks"] if block["type"] == "buttons" for button in block["buttons"] if "copy_text" in button]
+		assert copied == [image], shown
+		dcb.set_reply_context(ADMIN)
+		dcb.note_pressed_message(phone.call("cerrar", menu).message)
+		dcb.leave_message(menu)
+		dcb.send_message(message="¿seguro?", reply_markup=dcb.create_confirm_keyboard("update|h_local:abc12"))
+		dcb.clear_reply_context()
+		phone.press(dcb.PREVIOUS_SCREEN)
+		assert phone.screen[menu] == shown, phone.screen[menu]
+	# What Telegram would refuse has no button.
+	assert buttons.copy_button("x", "") is None and buttons.copy_button("x", "y" * 257) is None
+	assert None not in [button for row in dcb.info_markup("h_local:abc12", False, False, None, image="y" * 300).keyboard for button in row]
+
+
+def test_a_compose_is_shown_folded_and_comes_with_its_file():
+	compose = "services:\n  web:\n    image: nginx\n    command: a < b\n"
+	original = dcb.manager_for
+	dcb.manager_for = lambda ref: MagicMock(get_docker_compose=lambda **kw: compose)
+	try:
+		for refuses in (False, True):
+			with Phone(refuses) as phone:
+				dcb.set_reply_context(ADMIN)
+				dcb.compose(dcb.make_ref(HOST, "abc12"), "web")
+				dcb.clear_reply_context()
+				if refuses:
+					# Without blocks, the file alone, with what it is under it.
+					assert phone.screen[phone.last]["document"] == "docker-compose.txt", phone.screen
+					assert "<details>" not in phone.screen[phone.last]["text"], phone.screen
+					continue
+				blocks = phone.screen[phone.last]["blocks"]
+				assert [block["type"] for block in blocks] == ["heading", "paragraph", "details", "document", "buttons"], blocks
+				assert "".join(blocks[2]["blocks"][0]["text"]) == compose.rstrip("\n") or "".join(blocks[2]["blocks"][0]["text"]) == compose, blocks[2]
+				assert len(phone.screen) == 1 and phone.data() == ["pickAgain|Compose", "cerrar"], phone.screen
+	finally:
+		dcb.manager_for = original
+
+
+def test_a_log_file_has_its_buttons_inside_and_goes_back_to_its_list():
+	"""It was a file with a keyboard under it, and only a way to close."""
+	original, picker, picked = dcb.manager_for, dcb.send_picker, []
+	dcb.manager_for = lambda ref: MagicMock(show_logs_raw=lambda **kw: ("one\ntwo\n", True))
+	dcb.send_picker = lambda action: picked.append((action, dcb.pending_start_origin())) or dcb.send_message(message="lista", reply_markup=_keyboard([("x", "cerrar")]))
+	try:
+		for refuses in (False, True):
+			with Phone(refuses) as phone:
+				dcb.set_reply_context(ADMIN)
+				dcb.hand_over_start_menu(ADMIN, "containers")
+				dcb.log_file(dcb.make_ref(HOST, "abc12"), "web")
+				dcb.clear_reply_context()
+				shown = phone.screen[phone.last]
+				assert len(phone.screen) == 1 and phone.data() == ["pickAgain|Logfile", "cerrar"], phone.screen
+				if refuses:
+					assert shown["document"].startswith("logs_web") and "<h2>" not in shown["text"], shown
+				else:
+					assert [block["type"] for block in shown["blocks"]] == ["heading", "paragraph", "document", "buttons"], shown
+				phone.press("pickAgain|Logfile")
+				# Opened from /start, its list still knows the way there.
+				assert picked.pop() == ("Logfile", "containers") and len(phone.screen) == 1 and phone.reads() == "lista", phone.screen
+	finally:
+		dcb.manager_for, dcb.send_picker = original, picker
+
+
+def test_an_expired_list_can_only_be_closed():
+	"""There is no use going back to it."""
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.send_message(message="lista", reply_markup=_keyboard([("todas", "updateSelected|1")], [("x", "cerrar")]))
+		dcb.clear_reply_context()
+		phone.press("updateSelected|1")
+		assert phone.reads() == plain(text("update_list_expired")) and phone.data() == ["cerrar"], (phone.reads(), phone.data())
+
+
+def test_closing_what_telegram_no_longer_deletes_takes_its_buttons():
+	"""Past 48 hours it refuses, and Close did nothing at all."""
+	keyboard = _keyboard([("uno", "info|h_local:abc12")], [("cerrar", "cerrar")])
+	for started_since, refuses_rich in ((False, False), (True, False), (True, True)):
+		with Phone(refuses_rich) as phone:
+			dcb.set_reply_context(ADMIN)
+			menu = dcb.send_message(message="elige <b>uno</b>", reply_markup=keyboard).message_id
+			dcb.clear_reply_context()
+			phone.old.add(menu)
+			if started_since:
+				dcb._shown.clear()
+			phone.press("cerrar", menu)
+			assert phone.data(menu) == [] and phone.screen[menu]["text"] == "elige <b>uno</b>", phone.screen
+			assert len(phone.screen) == 1, phone.screen
+
+
+def test_a_message_telegram_does_not_hand_over_can_be_closed():
+	"""One too old comes without its content, nor the `id` telebot gives the others."""
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		menu = dcb.send_message(message="elige", reply_markup=_keyboard([("cerrar", "cerrar")])).message_id
+		dcb.clear_reply_context()
+		call = phone.call("cerrar", menu)
+		call.message = telebot.types.InaccessibleMessage(chat=MagicMock(id=ADMIN, type="private", is_forum=False), message_id=menu, date=0)
+		dcb.button_controller(call)
+		assert not phone.screen, phone.screen
+
+
+def test_an_old_message_is_not_left_saying_something_is_being_done():
+	"""What was going to be deleted, as "Stopping…", stays: it says how it ended."""
+	monitor, undo = _events({"stop_container": lambda **kw: None})
+	dcb.TELEGRAM_GROUP = "-100"
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			menu = dcb.send_message(message="elige", reply_markup=_keyboard([("cerrar", "cerrar")])).message_id
+			phone.old.add(menu)
+			dcb.leave_message(menu)
+			dcb.stop(dcb.make_ref(HOST, "abc12"), "nginx")
+			dcb.clear_reply_context()
+			assert phone.reads(menu) == plain(text("stopping", "nginx")), phone.screen
+			time.sleep(0.3)
+			assert phone.reads(menu) == plain(text("stopped_container", "nginx")), phone.screen
+	finally:
+		undo()
+
+
+def test_going_back_twice_within_a_second_goes_back_twice():
+	"""Telegram dates an edit in seconds: two screens painted in the same one are told apart by what they show."""
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			schedules.send_menu()
+			dcb.clear_reply_context()
+			phone.press("schedAdd")
+			phone.type("tarea")
+			phone.type("@daily")
+			phone.press("schedAnswer|prune")
+			phone.tick = 0
+			phone.press("schedBack")
+			phone.press("schedBack")
+			assert schedules.load_state(ADMIN)["asking"] == "cron", schedules.load_state(ADMIN)
+	finally:
+		tb._restore_hosts()
+
+
+def test_a_press_a_host_did_not_answer_can_be_tried_again():
+	original = (dcb.name_by_reference, dcb.locate_container_on_host, dcb.logs)
+	answers, shown = [(None, "no route to host"), ("abc12", None)], []
+	dcb.name_by_reference = lambda ref, since: ("nginx", None)
+	dcb.locate_container_on_host = lambda host_id, name: answers.pop(0)
+	dcb.logs = lambda ref, name: shown.append(name)
+	data = f"logs|{dcb.make_ref(HOST, 'abc12')}"
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.send_message(message="elige", reply_markup=_keyboard([("nginx", data)]))
+			dcb.clear_reply_context()
+			menu = phone.last
+			phone.press(data, menu)
+			assert shown == [] and data in phone.data(menu)
+			phone.press(data, menu)
+			assert shown == ["nginx"], phone.log
+	finally:
+		dcb.name_by_reference, dcb.locate_container_on_host, dcb.logs = original
+
+
+def test_a_notice_goes_to_its_topic_and_not_to_the_one_the_button_was_in():
+	"""The line of the action was looked for by its chat, and the notice was painted on it in whatever topic it was."""
+	original, group = (dcb.TELEGRAM_GROUP, dcb.TELEGRAM_THREAD), -100500
+	dcb.TELEGRAM_GROUP, dcb.TELEGRAM_THREAD = str(group), 5
+	try:
+		for topic, taken in ((77, False), (5, True)):
+			sent = MagicMock()
+			sent.chat.id = group
+			dcb.set_reply_context(group, topic)
+			dcb.action_lines.put(HOST, "web", sent)
+			assert dcb.notice_place() == (str(group), 5)
+			assert (dcb.action_lines.take(HOST, "web", dcb.notice_place()) is sent) == taken, topic
+			# Whoever the action answers itself has theirs, wherever it is.
+			assert (dcb.action_lines.take(HOST, "web") is sent) != taken, topic
+			with dcb.outside_of_the_answer():
+				assert dcb.get_reply_thread_id(group) == 5
+			assert dcb.get_reply_thread_id(group) == topic
+	finally:
+		dcb.clear_reply_context()
+		dcb.TELEGRAM_GROUP, dcb.TELEGRAM_THREAD = original
+
+
+def test_a_host_that_does_not_answer_keeps_the_way_back_to_start():
+	with _Fleet() as fleet, Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		menu = dcb.send_message(message="hosts", reply_markup=_keyboard([("nas", "pickHost|Info|h_nas")], [("x", "cerrar")])).message_id
+		dcb.clear_reply_context()
+		dcb.set_start_origin(ADMIN, menu, "containers")
+		fleet.down.add("h_nas")
+		phone.press("pickHost|Info|h_nas", menu)
+		assert phone.data() == OUT and dcb.start_origin(ADMIN, phone.last) == "containers", phone.data()
+		phone.press(dcb.PREVIOUS_SCREEN)
+		assert "startCategory|containers" in phone.data() and dcb.start_origin(ADMIN, phone.last) == "containers", phone.data()
+
+
+def test_a_container_that_cannot_be_recreated_leaves_its_log_to_who_says_so():
+	owner = dcb.DockerManager.__new__(dcb.DockerManager)
+	owner.host_id, owner.update_client = HOST, MagicMock(side_effect=RuntimeError("no such container"))
+	dcb.forget_failures()
+	assert owner.recreate_with_overrides("abc", "qbittorrent", {}) == text("error_updating_container", "qbittorrent")
+	assert "no such container" in dcb.failure_text("error_recreating_namespace_dependent", "qbittorrent")
+
+
+def test_a_button_of_another_chat_does_not_drop_a_question():
+	"""The private chat and the group number their messages apart, and both can have a 120."""
+	dcb.set_reply_context(ADMIN)
+	try:
+		dcb.save_command_request_state(ADMIN, "h_local:abc12", "web", 120)
+		dcb.drop_typed_questions(ADMIN, 120, -100500)
+		assert dcb.load_command_request_state(ADMIN)
+		dcb.drop_typed_questions(ADMIN, 120, ADMIN)
+		assert not dcb.load_command_request_state(ADMIN)
+	finally:
+		dcb.clear_command_request_state(ADMIN)
+		dcb.clear_reply_context()
+
+
+def test_a_host_slow_to_list_its_containers_is_not_down():
+	original = dcb.hosts_with_containers, dcb.host_registry.status_snapshot
+	local, slow, down = ({"id": name, "alias": name} for name in ("h_local", "h_slow", "h_down"))
+	dcb.hosts_with_containers = lambda **kw: [(local, None, ["a", "b"])]
+	dcb.host_registry.status_snapshot = lambda *a, **kw: {"h_local": (True, ""), "h_slow": (True, ""), "h_down": (False, "x")}
+	try:
+		totals = dcb.containers_by_host()
+		assert totals == {"h_local": 2, "h_slow": None}, totals
+		rows = dcb.hosts_table([local, slow, down], totals).split("\n")[1:-1]
+		assert [text("starting_host_silent") in row for row in rows] == [False, False, True], rows
+		assert text("starting_host_up") in rows[1] and text("containers_count", 2) in rows[0], rows
+	finally:
+		dcb.hosts_with_containers, dcb.host_registry.status_snapshot = original
+
+
+def _ordered(typed):
+	message = MagicMock(text=typed, message_id=5, id=5, message_thread_id=None, reply_to_message=None)
+	message.from_user.id, message.from_user.username = ADMIN, "test"
+	message.chat.id, message.chat.type, message.chat.is_forum = ADMIN, "private", False
+	dcb.command_controller(message)
+
+
+def test_a_port_is_put_down_to_whoever_publishes_it():
+	"""One on the host's network sees every port of the machine, and was named for another's."""
+	on_host = MagicMock(status="running", attrs={"HostConfig": {"NetworkMode": "host"}})
+	on_host.name = "tailscale"
+	on_host.exec_run.return_value = MagicMock(exit_code=0, output=b"LISTEN 0.0.0.0:8080")
+	web = MagicMock(status="running", attrs={"HostConfig": {"NetworkMode": "bridge", "PortBindings": {"80/tcp": [{"HostPort": "8080"}]}}})
+	web.name = "web"
+	owner = MagicMock(list_containers=lambda **kw: [on_host, web])
+	assert dcb.port_manager.check_port_availability(8080, manager=owner)[2] == "web"
+	assert dcb.port_manager.check_port_availability(9999, manager=owner)[2] == "tailscale"
+
+
+def test_why_a_host_does_not_answer_is_said_without_class_names():
+	reason = dcb.host_registry.plain_reason
+	wrapped = ("Error while fetching server API version: HTTPConnectionPool(host='127.0.0.1', port=1): Max retries exceeded with url: /version "
+				"(Caused by NewConnectionError(\"HTTPConnection(host='127.0.0.1', port=1): Failed to establish a new connection: [Errno 111] Connection refused\"))")
+	assert reason(wrapped) == "Connection refused"
+	assert reason("('Connection aborted.', PermissionError(13, 'Permission denied'))") == "Permission denied"
+	assert reason("[Errno -2] Name does not resolve") == "Name does not resolve"
+	down = dcb.host_registry.HostUnavailable("h_nas", wrapped)
+	assert down.reason == "Connection refused" and "HTTPConnectionPool" in str(down), "entero en el log"
+	assert isinstance(dcb.host_registry.HostUnavailable("h_nas", dcb.host_registry.NoAnswer(5)).reason, dcb.host_registry.NoAnswer)
+	assert reason("invalid TLS configuration: no cert") == "invalid TLS configuration: no cert" and reason("") == ""
+
+
+def test_stopping_what_is_stopped_gets_an_answer():
+	"""Docker does nothing and tells nobody, and the "stopping" line just went away."""
+	original = dcb.manager_for, dcb.is_own_container
+	dcb.is_own_container = lambda *a: False
+	try:
+		for action, status, key in ((dcb.stop, "exited", "already_stopped"), (dcb.run, "running", "already_running")):
+			owner = dcb.DockerManager.__new__(dcb.DockerManager)
+			owner.host_id, owner.client = HOST, MagicMock()
+			container = owner.client.containers.get.return_value
+			container.status, container.labels = status, {}
+			dcb.manager_for = lambda ref: owner
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				assert action("h_local:abc12", "web") is None
+				dcb.clear_reply_context()
+				assert len(phone.screen) == 1 and phone.reads().endswith(plain(text(key, "web"))), phone.screen
+			assert not container.start.called and not container.stop.called
+	finally:
+		dcb.manager_for, dcb.is_own_container = original
+
+
+def test_a_name_that_is_not_there_is_said_on_the_list():
+	"""It opened the list with no word about it, as if nothing had been typed."""
+	with _Fleet() as fleet, Phone() as phone:
+		_ordered("/logs noex<iste")
+		assert plain(text("container_not_found", "noex&lt;iste")) in phone.reads() and len(phone.screen) == 1, phone.reads()
+		phone.screen.clear()
+		_ordered("/logs")
+		assert "noex" not in phone.reads()
+
+
+def test_a_name_is_found_as_a_phone_writes_it_and_by_its_service():
+	container = tb._container("tienda-app-1", "running")
+	container.labels = {"com.docker.compose.service": "app"}
+	other = tb._container("Web", "running")
+	other.labels = {}
+	original = dcb.hosts_with_containers, dcb.unreachable_hosts
+	dcb.unreachable_hosts = lambda sections: []
+	try:
+		dcb.hosts_with_containers = lambda *a, **kw: [({"id": HOST, "alias": "casa"}, None, [container, other])]
+		assert [dcb.resolve_container_argument(typed)[1] for typed in ("App", "web", "Web", "TIENDA-APP-1")] == ["tienda-app-1", "Web", "Web", "tienda-app-1"]
+		# Two of them, and it is not for the bot to choose.
+		twin = tb._container("otra-app-1", "running")
+		twin.labels = {"com.docker.compose.service": "app"}
+		dcb.hosts_with_containers = lambda *a, **kw: [({"id": HOST, "alias": "casa"}, None, [container, twin])]
+		assert dcb.resolve_container_argument("app") == (None, "app", [])
+	finally:
+		dcb.hosts_with_containers, dcb.unreachable_hosts = original
+
+
+def test_nobody_answering_is_not_nothing_to_do():
+	"""With Docker down, everything was "up to date" and there was nothing to start."""
+	original = dcb.hosts_with_containers, dcb.host_registry.status_snapshot, dcb.host_registry.host_status
+	dcb.hosts_with_containers = lambda *a, **kw: []
+	dcb.host_registry.status_snapshot = lambda *a, **kw: {entry["id"]: (False, "Connection refused") for entry in dcb.host_registry.hosts()}
+	dcb.host_registry.host_status = lambda host_id: (False, "Connection refused")
+	try:
+		for hosts in (tb.HOST_FIXTURE[:1], tb.HOST_FIXTURE):
+			tb._with_hosts(hosts, unreachable=())
+			for command, key in (("/updateall", "already_updated_all"), ("/run", "no_containers_to_start")):
+				with Phone() as phone:
+					_ordered(command)
+					assert plain(text(key)) not in phone.reads(), phone.reads()
+					assert (("Connection refused" in phone.reads()) if len(hosts) == 1 else plain(text("starting_host_silent")) in phone.reads()), phone.reads()
+	finally:
+		dcb.hosts_with_containers, dcb.host_registry.status_snapshot, dcb.host_registry.host_status = original
+		tb._restore_hosts()
+
+
+def test_a_command_for_a_stopped_container_is_not_asked_for():
+	"""It was, to answer with Docker's 409 once written."""
+	original = dcb._status_now
+	try:
+		for status, button in (("exited", "button_start"), ("paused", "button_logs_resume")):
+			dcb._status_now = lambda ref: status
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				dcb.ask_command(ADMIN, "h_local:abc12", "web")
+				dcb.clear_reply_context()
+				assert phone.data()[0] == "run|h_local:abc12" and phone.labels()[0] == text(button), phone.labels()
+				assert not dcb.load_command_request_state(ADMIN)
+	finally:
+		dcb._status_now = original
+
+
+def test_a_paused_container_can_be_resumed_from_its_info():
+	ref = "h_local:abc12"
+	assert harness.keyboard_labels(dcb.info_markup(ref, False, "button_logs_resume", None))[0] == text("button_logs_resume")
+	assert harness.keyboard_labels(dcb.info_markup(ref, False, True, None))[0] == text("button_start")
+	assert [dcb.START_BUTTONS.get(status, status in ("exited", "dead", "created")) for status in ("paused", "exited", "running")] == ["button_logs_resume", True, False]
+
+
+def test_a_wrong_number_is_asked_again():
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.ask_mute(ADMIN)
+		dcb.clear_reply_context()
+		phone.type("hola")
+		assert plain(text("error_use_mute_command", dcb.MUTE_MAX_MINUTES)) in phone.reads() and dcb.load_text_input_state(ADMIN), phone.reads()
+		phone.type("100000")
+		assert dcb.load_text_input_state(ADMIN) and len(phone.screen) == 1 and not dcb.is_muted()
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		dcb.ask_port_to_check(ADMIN, HOST)
+		dcb.clear_reply_context()
+		for typed in ("hola", "0", "70000", "²"):
+			phone.type(typed)
+			assert plain(text("ports_invalid_number")) in phone.reads() and dcb.load_port_check_request_state(ADMIN), (typed, phone.reads())
+
+
+def test_an_empty_log_is_not_a_failure():
+	"""Telegram refuses an empty file, and it was told as an error reading the log."""
+	original = dcb.manager_for
+	dcb.manager_for = lambda ref: MagicMock(show_logs_raw=lambda **kw: ("\n", False))
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.log_file("h_local:abc12", "web")
+			dcb.clear_reply_context()
+			assert plain(text("logs_empty")) in phone.reads() and phone.data() == ["pickAgain|Logfile", "cerrar"], phone.screen
+	finally:
+		dcb.manager_for = original
+
+
+def test_paused_containers_are_counted():
+	"""/list left them out of both counts, and /start called them stopped."""
+	containers = [tb._container(name, status) for name, status in (("a", "running"), ("b", "exited"), ("c", "created"), ("d", "paused"))]
+	assert [how_many for _what, how_many in dcb.state_counts(containers)] == [1, 2, 1]
+	assert len(dcb.state_counts(containers[:2])) == 2
+
+
+def test_an_empty_schedule_offers_nothing_to_edit():
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		schedules.send_menu()
+		dcb.clear_reply_context()
+		assert "schedAdd" in phone.data() and not any(data.startswith("schedPick") for data in phone.data()), phone.data()
+
+
+def test_a_project_says_its_host_and_what_for():
+	with _Fleet() as fleet, Phone() as phone:
+		_ordered("/stop")
+		phone.press("pickHost|Stop|h_nas")
+		phone.press(next(data for data in phone.data() if data.startswith("enterStopProject")))
+		assert phone.reads().startswith(plain(text("start_cmd_stop"))) and "nas" in phone.reads(), phone.reads()
+
+
+def test_the_log_of_a_crash_is_only_of_that_run():
+	"""With the lines of the runs before it, the same error was read twice."""
+	monitor = dcb.DockerEventMonitor(HOST)
+	for state, since in (({"Running": False, "StartedAt": "2026-12-25T10:00:00.5Z"}, True), ({"Running": True, "StartedAt": "2026-12-25T10:00:00Z"}, False),
+						({"Running": False, "StartedAt": "0001-01-01T00:00:00Z"}, False), ({}, False)):
+		container = MagicMock(attrs={"State": state})
+		container.logs.return_value = b"boom"
+		monitor._inspect = lambda container_id: container
+		assert "boom" in monitor._last_logs("abc")
+		assert ("since" in container.logs.call_args.kwargs) == since, state
+
+
+def test_dependents_that_did_not_come_back_are_named():
+	"""It said that all of them had restarted, whatever had happened."""
+	told, quiet = [], []
+	good, bad = tb._container("app", "running"), tb._container("worker", "running")
+	for container in (good, bad):
+		container.labels = {"com.docker.compose.service": container.name}
+	bad.start.side_effect = RuntimeError("no")
+	original = dcb.update_notify, dcb.through
+	dcb.update_notify, dcb.through = (lambda host_id, chat: told.append), (lambda client, container: container)
+	try:
+		dcb._restart_dependents(MagicMock(host_id=HOST), [good, bad], "db", None, None, quiet.append)
+	finally:
+		dcb.update_notify, dcb.through = original
+	assert len(told) == 1 and told[0].startswith("⚠️") and "worker" in told[0] and "app" not in told[0], told
+	assert not any(said.startswith("✅") for said in quiet), quiet
+
+
+# ----------------------------------------------------------------------------
+# What can be done from a message about a container
+# ----------------------------------------------------------------------------
+
+def _info_owner(status="running", own=False):
+	"""A manager whose /info says `status`, and changes it as it is acted on."""
+	state = {"status": status}
+	gathered = lambda: {"name": "web", "status": state["status"], "own": own, "image": "nginx:alpine", "update_mode": None, "update_mode_label": None}
+	owner = MagicMock(host_id=HOST)
+	owner.show_logs.side_effect = lambda **kw: "<pre>log</pre>"
+	owner.get_info.side_effect = lambda **kw: (f"<h2>web</h2>\n{state['status']}", False, state["status"] == "exited", gathered())
+	for method, after in (("start_container", "running"), ("stop_container", "exited"), ("restart_container", "running")):
+		getattr(owner, method).side_effect = lambda after=after, **kw: state.update(status=after)
+	return owner
+
+
+def test_info_offers_what_its_container_can_do():
+	ref = f"{HOST}:abc12"
+	offered = lambda status, own=False: harness.keyboard_callbacks(dcb.info_markup(ref, False, False, None, status=status, own=own))[:-2]
+	assert offered("running") == [f"act|stop|{ref}", f"act|restart|{ref}", f"infoLogs|{ref}"]
+	assert offered("exited") == offered("created") == offered("paused") == [f"act|run|{ref}", f"infoLogs|{ref}"]
+	assert harness.keyboard_labels(dcb.info_markup(ref, False, False, None, status="paused"))[0] == text("button_logs_resume")
+	assert offered("running", own=True) == [f"infoLogs|{ref}"], "el propio bot no se para a sí mismo"
+
+
+def test_acting_from_info_leaves_it_there_as_it_is_afterwards():
+	original = dcb.manager_for, dcb.name_by_reference, dcb.locate_container_on_host
+	owner = _info_owner()
+	dcb.manager_for = lambda ref: owner
+	dcb.locate_container_on_host = lambda host_id, name: ("abc12", None)
+	ref = f"{HOST}:abc12"
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.info(ref, "web")
+			dcb.clear_reply_context()
+			screen = phone.last
+			phone.press(f"act|stop|{ref}")
+			assert owner.stop_container.call_count == 1 and f"act|run|{ref}" in phone.data(screen), phone.data(screen)
+			assert "exited" in phone.reads(screen) and len(phone.screen) == 2, "lo hecho se dice debajo"
+			phone.press(f"act|run|{ref}", screen)
+			assert f"act|stop|{ref}" in phone.data(screen) and owner.start_container.call_count == 1
+			phone.press(f"act|restart|{ref}", screen)
+			assert owner.restart_container.call_count == 1
+
+			# Its log goes on it, and Back returns to it, paused or not.
+			phone.press(f"infoLogs|{ref}", screen)
+			assert f"info|{ref}" in phone.data(screen) and f"act|stop|{ref}" not in phone.data(screen), phone.data(screen)
+			dcb.log_followers.rest(ref, "web", ADMIN, screen, "log", datetime.now())
+			assert f"info|{ref}" in phone.data(screen), phone.data(screen)
+			phone.press(f"info|{ref}", screen)
+			assert f"act|stop|{ref}" in phone.data(screen)
+			# A log picked from its list goes back to the list, also there.
+			dcb.set_reply_context(ADMIN)
+			dcb.leave_message(screen)
+			dcb.logs(ref, "web")
+			dcb.clear_reply_context()
+			assert "pickAgain|Logs" in phone.data(screen), phone.data(screen)
+	finally:
+		dcb.manager_for, dcb.name_by_reference, dcb.locate_container_on_host = original
+
+
+def test_a_failure_offers_its_log_and_what_would_help():
+	monitor, undo = _events({})
+	monitor._last_logs = monitor._last_health_output = lambda container_id: None
+	crash, channel = _event("die"), dcb.notification_channel
+	crash["Actor"]["Attributes"]["exitCode"] = "1"
+	verbs = lambda phone: [data.rsplit("|", 1)[0] for data in phone.data()]
+	try:
+		with Phone() as phone:
+			monitor._handle_event(crash)
+			assert verbs(phone) == ["noticeLogs", "act|run"], phone.data()
+			monitor._handle_event(_event("health_status: unhealthy"))
+			assert verbs(phone) == ["noticeLogs", "act|restart"], phone.data()
+			monitor._handle_event(_event("health_status: healthy"))
+			assert phone.data() == [], "se ha recuperado: no hay nada que hacer"
+			monitor._handle_event(_event("start"))
+			assert phone.data() == [], phone.data()
+			# Three in a row: a loop, which is stopped.
+			for _ in range(3):
+				monitor._handle_event(crash)
+			assert text("restart_loop", "nginx").split("\n")[0].replace("<h2>", "").replace("</h2>", "") in phone.reads(), phone.reads()
+			assert verbs(phone) == ["noticeLogs", "act|stop"], phone.data()
+		# The bot takes no press in a channel, so it offers none.
+		dcb.notification_channel = lambda: "-100123"
+		with Phone() as phone:
+			dcb.DockerEventMonitor._handle_event(monitor, _event("health_status: healthy"))
+			assert monitor._offer("abc12", "nginx", "run") == {}
+	finally:
+		dcb.notification_channel = channel
+		undo()
+
+
+def test_the_log_from_a_notice_leaves_the_notice():
+	original = dcb.manager_for, dcb.locate_container_on_host
+	dcb.manager_for = lambda ref: MagicMock(show_logs=lambda **kw: "<pre>log</pre>")
+	dcb.locate_container_on_host = lambda host_id, name: ("abc12", None)
+	try:
+		with Phone() as phone:
+			ref = f"{HOST}:abc12"
+			dcb.set_reply_context(ADMIN)
+			notice = dcb.send_message(message="<h2>web ha fallado</h2>", reply_markup=_keyboard([("Logs", f"noticeLogs|{ref}")])).message_id
+			dcb.save_container_refs(ADMIN, notice, [(ref, "web")])
+			dcb.clear_reply_context()
+			phone.press(f"noticeLogs|{ref}", notice)
+			assert "ha fallado" in phone.reads(notice) and "log" in phone.reads() and phone.last != notice, phone.screen
+	finally:
+		dcb.manager_for, dcb.locate_container_on_host = original
+
+
+# ----------------------------------------------------------------------------
+# Without typing
+# ----------------------------------------------------------------------------
+
+def test_mute_is_a_tap():
+	muted = lambda: dcb._mute_until() - time.time()
+	try:
+		for value, seconds in (("15", 900), ("60", 3600), ("480", 28800)):
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				dcb.ask_mute(ADMIN)
+				dcb.clear_reply_context()
+				phone.press(f"muteFor|{value}")
+				assert abs(muted() - seconds) < 5 and phone.reads().startswith(MUTED) and len(phone.screen) == 1, phone.reads()
+				assert not dcb.load_text_input_state(ADMIN), "lo siguiente que escriba no es una respuesta"
+		for now, hours in ((datetime(2026, 12, 25, 23, 0), 9), (datetime(2026, 12, 26, 2, 0), 6), (datetime(2026, 12, 26, 8, 0), 24)):
+			assert dcb.mute_for(dcb.MUTE_UNTIL, now) and abs(muted() - hours * 3600) < 5, (now, muted())
+		dcb.unmute()
+		assert not dcb.mute_for("999999") and not dcb.mute_for(None) and not dcb.is_muted()
+	finally:
+		dcb.unmute()
+
+
+def test_a_task_is_timed_without_knowing_cron():
+	from croniter import croniter
+	picked = (
+		(["hour"], "0 * * * *"), (["boot"], "@reboot"), (["day", "h3"], "0 3 * * *"), (["week", "d1", "h22"], "0 22 * * 1"),
+		(["week", "d0", "h0"], "0 0 * * 0"), (["month", "d28", "h6"], "0 6 28 * *"))
+	for taps, cron in picked:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			schedules.start(ADMIN, {"task": {"name": "x", "action": "mute", "minutes": 5}, "asking": None})
+			dcb.clear_reply_context()
+			for tap in taps:
+				phone.press(f"schedWhen|{tap}")
+				assert len(phone.screen) == 1
+			state = schedules.load_state(ADMIN)
+			assert state["task"]["cron"] == cron and "when" not in state, (taps, state)
+	# What the buttons say is when it runs.
+	monday = croniter("0 22 * * 1", datetime(2026, 12, 25)).get_next(datetime)
+	assert (monday.weekday(), monday.hour) == (0, 22) and text("weekday_1") in formatting.describe_cron("0 22 * * 1")
+
+
+def test_picking_when_goes_back_a_step_and_takes_a_typed_time():
+	with Phone() as phone:
+		dcb.set_reply_context(ADMIN)
+		schedules.start(ADMIN, {"task": {"name": "x", "action": "mute", "minutes": 5}, "asking": None})
+		dcb.clear_reply_context()
+		phone.press("schedWhen|week")
+		assert "schedWhen|d1" in phone.data() and "schedWhen|h3" not in phone.data()
+		phone.press("schedWhen|d5")
+		assert "schedWhen|h3" in phone.data()
+		phone.press("schedBack")
+		assert "schedWhen|d5" in phone.data()
+		phone.press("schedBack")
+		assert "schedWhen|week" in phone.data()
+		phone.press("schedWhen|month")
+		phone.press("schedWhen|d15")
+		phone.type("25:00")
+		assert text("schedule_invalid_cron") in phone.reads() and "schedWhen|h3" in phone.data(), phone.reads()
+		phone.type("8:30")
+		assert schedules.load_state(ADMIN)["task"]["cron"] == "30 8 15 * *"
+	for typed, steps, cron in (("8:30", None, "30 8 * * *"), ("23:59", ["week", "d0"], "59 23 * * 0"), ("*/5 * * * *", ["day"], "*/5 * * * *"), ("8:30", ["week"], "8:30")):
+		assert schedules.typed_when(typed, {"when": steps}) == cron, typed
+	schedules.forget_state(ADMIN)
+
+
+def test_a_cron_is_read_in_words():
+	said = formatting.describe_cron
+	assert said("0 3 * * *") == said("00 03 * * *") == text("cron_daily", "03:00") and said("@daily") == text("cron_daily", "00:00")
+	assert said("30 8 1 * *") == text("cron_monthly", 1, "08:30") and said("0 0 * * 7") == said("@weekly") == text("cron_weekly", text("weekday_0"), "00:00")
+	assert said("*/15 * * * *") == text("cron_minutes", 15) and said("0 */6 * * *") == text("cron_hours", 6) and said("5 * * * *") == text("cron_hourly", 5)
+	assert said("@hourly") == said("0 * * * *") and said("0 * * * *").casefold() == text("schedule_every_hour").casefold()
+	# Not said rather than said wrong: every seven minutes is not what this one is.
+	for other in ("*/7 * * * *", "0 */5 * * *", "0 3 * * 1-5", "0 3 1 1 *", "0 3 1 * 1", "0 3,4 * * *", "* * * * *", "*/1 * * * *", "@reboot", "@yearly", "", None):
+		assert said(other) is None, other
+
+
+# ----------------------------------------------------------------------------
+# Before deleting, and the tags
+# ----------------------------------------------------------------------------
+
+def test_a_prune_says_what_it_would_delete():
+	tb._with_hosts([tb.HOST_FIXTURE[0]], unreachable=())
+	undo = _prune_answers(("liberado", "", True))
+	owner = dcb.manager(HOST)
+	names = [f"contenedor-{number}" for number in range(20)]
+	try:
+		for unused, there, offered in ((dcb.Unused(names[:2], 2), ["contenedor-1", text("prune_total", 2)], True),
+								(dcb.Unused(names, 20, 2048), ["contenedor-14", text("info_more", 5), text("prune_total_size", 20, "2.0 KiB")], True),
+								(dcb.Unused([], 7), [text("prune_total", 7)], True),
+								(dcb.Unused([], 0), [text("prune_nothing", text("button_images"))], False)):
+			owner.prune_preview.return_value = unused
+			with Phone() as phone:
+				dcb.set_reply_context(ADMIN)
+				dcb.send_prune_menu()
+				dcb.clear_reply_context()
+				phone.press(f"prune|confirmPruneImages|{HOST}")
+				assert all(plain(said) in phone.reads() for said in there) and "contenedor-15" not in phone.reads(), phone.reads()
+				assert (f"prune|pruneImages|{HOST}" in phone.data()) == offered and dcb.PREVIOUS_SCREEN in phone.data(), phone.data()
+	finally:
+		undo()
+		tb._restore_hosts()
+
+
+def test_only_what_docker_would_prune_is_named():
+	owner = dcb.DockerManager.__new__(dcb.DockerManager)
+	api = MagicMock(_version="1.51")
+	api.volumes.return_value = {"Volumes": [{"Name": "datos", "Labels": None}, {"Name": "a" * 64, "Labels": {"com.docker.volume.anonymous": ""}}]}
+	assert owner._unused_volumes(api) == dcb.Unused([], 1)
+	api._version = "1.41"
+	assert owner._unused_volumes(api).count == 2, "antes se llevaba también los que tienen nombre"
+	assert owner._unused_builds(api) is None
+	# Docker 28 lists as unused a network that has a container.
+	api.networks.return_value = [{"Name": "libre"}, {"Name": "usada"}]
+	api.containers.return_value = [{"Names": ["/web"], "State": "running", "ImageID": "sha256:1", "NetworkSettings": {"Networks": {"usada": {}}}},
+									{"Names": ["/viejo"], "State": "exited", "ImageID": "sha256:2", "NetworkSettings": {"Networks": {"libre": {}}}}]
+	assert owner._unused_networks(api).names == ["libre"]
+	assert owner._unused_containers(api) == dcb.Unused(["viejo"], 1)
+	api.images.return_value = [{"Id": "sha256:1", "Size": 5, "RepoTags": ["a"]}, {"Id": "sha256:" + "3" * 64, "Size": 1024, "RepoTags": ["<none>:<none>"]}, {"Id": "sha256:4", "Size": 2048, "RepoTags": None}]
+	unused = owner._unused_images(api)
+	assert unused.count == 2 and unused.size == 3072 and "333333333333" in unused.names[1], unused
+
+
+def test_the_tags_like_the_one_in_use_go_first():
+	tags = ["latest", "alpine", "8.6.10-alpine3.23", "8.12.2-alpine", "8.12.2-alpine3.23", "8.10.5-alpine", "8.12-alpine", "8-alpine", "8.12.2-trixie", "8.12.2", "8"]
+	assert dcb.tags_like(tags, "alpine") == ["alpine", "8.12.2-alpine", "8.12.2-alpine3.23", "8.12-alpine", "8.10.5-alpine", "8.6.10-alpine3.23", "8-alpine"]
+	assert dcb.tags_like(tags, "8.12.2") == ["latest", "8.12.2", "8"]
+	assert dcb.tag_variant("version-1.43.4.10903-e5521bd8c-ls326") == dcb.tag_variant("version-1.44.0.1-0a1b2c3d4-ls1") == ("version", "ls")
+	assert dcb.tag_variant("v1.2") == dcb.tag_variant("latest") == () and dcb.tag_variant("3.12-slim-bookworm") == ("slim", "bookworm")
+	assert [dcb.image_tag(image) for image in ("redis", "redis:7", "nas:5000/app", "nas:5000/app:x", "redis@sha256:abc", "sha256:abc")] == ["latest", "7", "latest", "x", None, None]
+
+
+def test_changing_a_tag_marks_the_one_in_use_and_can_show_every_one():
+	original = dcb.manager_for, dcb.get_docker_tags, dcb.locate_container_on_host
+	owner = MagicMock()
+	container = owner.client.containers.get.return_value
+	container.attrs = {"Config": {"Image": "redis:8-alpine"}}
+	dcb.manager_for, dcb.locate_container_on_host = (lambda ref: owner), (lambda host_id, name: ("abc12", None))
+	dcb.get_docker_tags = lambda repo, host_id=None: ["8", "7", "8-alpine", "7-alpine", "latest"]
+	ref = f"{HOST}:abc12"
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			dcb.change_tag_container(ref, "cache")
+			dcb.save_container_refs(ADMIN, phone.last, [(ref, "cache")])
+			dcb.clear_reply_context()
+			assert phone.labels()[:3] == ["8-alpine", "7-alpine", text("button_tags_all", 5)], phone.labels()
+			assert phone.styles()["8-alpine"] == "success" and not phone.styles()["7-alpine"] and "redis:8-alpine" in phone.reads()
+			phone.press(f"tagsAll|{ref}")
+			assert phone.labels()[:5] == ["8", "7", "latest", "8-alpine", "7-alpine"] and f"changeTagContainer|{ref}" in phone.data(), phone.labels()
+			# One with nothing like it shows them all from the start.
+			container.attrs = {"Config": {"Image": "redis:rara"}}
+			dcb.set_reply_context(ADMIN)
+			dcb.change_tag_container(ref, "cache")
+			dcb.clear_reply_context()
+			assert len(phone.labels()) == 7 and "pickAgain|ChangeTag" in phone.data(), phone.labels()
+	finally:
+		dcb.manager_for, dcb.get_docker_tags, dcb.locate_container_on_host = original
+
+
+# ----------------------------------------------------------------------------
+# The channel, and what the bot says of itself
+# ----------------------------------------------------------------------------
+
+def test_the_channel_is_told_by_forwarding_a_message_of_it():
+	"""Its chatId is nowhere in the app."""
+	def forwarded(kind, **content):
+		return telebot.types.Message.de_json({
+			"message_id": 6, "date": 1, "chat": {"id": ADMIN, "type": "private"}, "from": {"id": ADMIN, "is_bot": False, "first_name": "x"},
+			"forward_origin": {"type": kind, "date": 1, **({"chat": {"id": -1001234, "type": "channel", "title": "c"}, "message_id": 9} if kind == "channel" else {"sender_user_name": "x"})}, **content})
+	photo = {"photo": [{"file_id": "a", "file_unique_id": "a", "width": 1, "height": 1}]}
+	original = dcb.apply_settings_text_value
+	told = []
+	dcb.apply_settings_text_value = lambda field, raw: told.append((field, raw)) or "ok"
+	try:
+		assert dcb.forwarded_channel(forwarded("channel", text="hola")) == -1001234
+		assert dcb.forwarded_channel(forwarded("hidden_user", text="hola")) is None
+		for handler, message in ((dcb.handle_text, forwarded("channel", text="hola")), (dcb.handle_forwarded_media, forwarded("channel", **photo))):
+			with Phone() as phone:
+				assert not dcb._asked_for_channel(ADMIN, ADMIN)
+				dcb.set_reply_context(ADMIN)
+				dcb.ask_text_input(ADMIN, "notification_channel", "settings_ask_channel")
+				dcb.clear_reply_context()
+				assert dcb._asked_for_channel(ADMIN, ADMIN)
+				handler(message)
+				assert told.pop() == ("notification_channel", "-1001234") and not dcb._asked_for_channel(ADMIN, ADMIN)
+	finally:
+		dcb.apply_settings_text_value = original
+
+
+def test_what_the_bot_says_of_itself_stays_and_goes_back():
+	"""/version was gone in fifteen seconds, with its links unread."""
+	for command in ("/version", "/donate"):
+		with Phone() as phone:
+			_ordered(command)
+			assert phone.data() == ["startCategory|about", "cerrar"], (command, phone.data())
+
+
+def test_nothing_to_update_says_when_it_was_looked_at():
+	original = dcb.pending_updates, dcb.store.last_update_check, dcb.host_registry.status_snapshot
+	dcb.pending_updates = lambda: []
+	dcb.host_registry.status_snapshot = lambda *a, **kw: {entry["id"]: (True, "") for entry in dcb.host_registry.hosts()}
+	try:
+		for checked, said in ((datetime.now().isoformat(), "already_updated_all"), (None, "updates_never_checked"), ("ayer", "already_updated_all")):
+			dcb.store.last_update_check = lambda: checked
+			with Phone() as phone:
+				_ordered("/updateall")
+				assert phone.reads().startswith(plain(text(said))) and phone.data()[0] == "checkAll", phone.reads()
+				assert ("<footer>" in buttons.message_html(phone.message(phone.last))) == (said == "already_updated_all" and checked != "ayer"), phone.reads()
+	finally:
+		dcb.pending_updates, dcb.store.last_update_check, dcb.host_registry.status_snapshot = original
+
+
+def test_checking_now_looks_at_every_host_and_answers_on_its_message():
+	original = dcb.hosts_with_containers, dcb.registry_update, dcb.pending_updates, dcb.save_container_update_status
+	containers = {host: [tb._container(name, "running") for name in names] for host, names in (("h_local", ("a", "b")), ("h_nas", ("c",)))}
+	seen, saved = [], []
+	dcb.hosts_with_containers = lambda *a, **kw: [({"id": host, "alias": host}, MagicMock(host_id=host), found) for host, found in containers.items()]
+	dcb.save_container_update_status = lambda image, name, has_update, host_id=None, versions=None: saved.append((name, has_update, host_id))
+	dcb.pending_updates = lambda: []
+	def look(client, host_id, container, image, pulled):
+		seen.append(container.name)
+		if container.name == "b":
+			raise RuntimeError("no hay red")
+		return container.name == "c", ("1", "2") if container.name == "c" else None
+	dcb.registry_update = look
+	try:
+		with Phone() as phone:
+			dcb.set_reply_context(ADMIN)
+			menu = dcb.send_message(message="al día", reply_markup=_keyboard([("x", "checkAll")], [("x", "cerrar")])).message_id
+			dcb.clear_reply_context()
+			phone.press("checkAll")
+			deadline = time.time() + 5
+			while dcb._checking_all.locked() and time.time() < deadline:
+				time.sleep(0.01)
+			assert seen == ["a", "b", "c"] and ("c", True, "h_nas") in saved, (seen, saved)
+			assert f"toggleUpdate|{dcb.container_ref('h_nas', containers['h_nas'][0])}" in phone.data(menu), phone.data(menu)
+			assert "no hay red" in buttons.message_html(phone.message(phone.last)) and len(phone.screen) == 2, phone.screen
+			# One at a time.
+			with dcb._checking_all:
+				dcb.set_reply_context(ADMIN)
+				dcb.check_all_updates()
+				dcb.clear_reply_context()
+			assert phone.reads() == plain(text("checking_already")) and len(seen) == 3
+	finally:
+		dcb.hosts_with_containers, dcb.registry_update, dcb.pending_updates, dcb.save_container_update_status = original

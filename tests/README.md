@@ -41,6 +41,7 @@ Docker que lo lanza.
 | `test_migration.py` | Que actualizar desde 4.x no cambie nada visible: valores importados tal cual, el entorno sin ganar tras el sembrado, y el silencio activo trasladado |
 | `test_bot.py` | Ajustes leídos en caliente, los menús de `/settings` y `/start`, y el registro de callbacks |
 | `test_listing.py` | Que un listado sea una sola petición al demonio y no una por contenedor, que lo que solo dice el `inspect` se siga pidiendo, y que un cliente `ssh://` conserve su conexión entre peticiones en vez de abrir un `ssh` nuevo en cada una. Con una comparativa de tiempos impresa |
+| `test_buttons.py` | Que cada pantalla, en los ocho idiomas, sea un mensaje con los botones dentro que Telegram acepta y se lee igual, qué dice cada color, que pulsar, volver y cerrar vayan sobre el mismo mensaje en vez de borrar y enviar, y que tras escribir una respuesta lo siguiente llegue al final del chat |
 | `test_real_docker.py` | **Contra Docker de verdad, solo con `--docker`.** Actualiza contenedores con toda la configuración posible y compara el `docker inspect` de antes y después; la ida y vuelta de `/compose`; dependientes de Compose y contenedores que comparten red; tags de un registro privado |
 
 ## Contra Docker de verdad
@@ -55,6 +56,11 @@ necesitan un demonio en `/var/run/docker.sock`, levantan un registro en
 `127.0.0.1:55000` para publicar versiones «nuevas» de una imagen, y tardan unos
 minutos. Solo tocan lo que crean: todo se llama `dcbtest-…` y lleva la etiqueta
 `dcbtest=1`, y la limpieza exige las dos cosas.
+
+La excepción es el test de `/prune`, que limpia el Docker entero para comparar lo
+que borra con lo que el bot dijo que borraría. Solo corre con
+`DCB_THROWAWAY_DOCKER=1`, que ponen el CI y `dev/run_tests.sh` porque el suyo es
+de usar y tirar. **No lo pongas contra tu Docker.**
 
 **Al subir la versión de `docker` en `requirements.txt`, pásalos antes de
 publicar.** `docker_update.py` usa dos piezas internas de docker-py
@@ -75,7 +81,7 @@ de otra plataforma necesita QEMU registrado, que Docker Desktop ya trae.
 cada tag y en cada pull request:
 
 - `unit`: Python 3.14 con solo `requirements.txt`.
-- `unit-alpine`: lo mismo sobre `alpine:3.25.0` con paramiko y ssh de apk, que
+- `unit-alpine`: lo mismo sobre `alpine:3.25.1` con paramiko y ssh de apk, que
   es lo que corre en producción.
 - `docker`: `--docker` en `ubuntu-26.04` (Docker 29 y Compose 5) y en
   `ubuntu-24.04` (Docker 28 y Compose 2). Docker no se porta igual en todas

@@ -18,6 +18,7 @@ keeps a chat message from ever carrying key material.
 
 import io
 import os
+import re
 import select
 import shutil
 import signal
@@ -112,9 +113,10 @@ class HostUnavailable(Exception):
 	"""
 
 	def __init__(self, host_id, reason):
+		# Whole in the log, and in a few words for whoever is told.
 		super().__init__(f"Host {host_id} is unavailable: {reason}")
 		self.host_id = host_id
-		self.reason = reason
+		self.reason = reason if isinstance(reason, NoAnswer) else plain_reason(reason)
 
 
 _lock = threading.RLock()
@@ -483,7 +485,18 @@ def failure_reason(client, error):
 	except TypeError:
 		pass
 	said = complaint() if complaint else None
-	return said or str(error)
+	return said or plain_reason(error)
+
+
+def plain_reason(error):
+	"""
+	What went wrong reaching a host, without the names of the classes that
+	carried it. The library wraps "Connection refused" in five lines of them,
+	and that was what the user was shown. Any other text, as it came.
+	"""
+	text = str(error)
+	causes = re.findall(r"\[Errno -?\d+\] ([^\"')\]]+)|\w+Error\(-?\d+, '([^']+)'\)", text)
+	return next(filter(None, causes[-1])).strip() if causes else text
 
 
 def _negotiate_api_version(client):

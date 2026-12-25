@@ -57,6 +57,8 @@ class Context:
 		"containerId", "containerName", "tag", "action", "containerIdx",
 		"originalMessageId", "commandId", "field",
 		"scheduleId", "value", "multiAction",
+		# Whether this is a second tap, on a screen the message has left.
+		"repeated",
 	)
 
 	def __init__(self, **fields):

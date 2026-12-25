@@ -2,7 +2,14 @@
 
 import os
 import sys
+import threading
+from collections import deque
 from datetime import datetime
+
+# What went wrong lately in each thread, for the message that says so to show
+# it: "see the bot's log" sent whoever read it to another screen.
+_failures = threading.local()
+FAILURES_KEPT = 5
 
 
 def _hide_token(message):
@@ -34,7 +41,34 @@ def _log(level, message):
 	# newline separately, and two threads logging at once —the event monitor
 	# and the update daemon starting, say— came out as one line glued to the
 	# next and an empty one after them.
-	sys.stdout.write(f'{datetime.now().strftime("%Y-%m-%d %H:%M:%S")} - {level}: {_hide_token(str(message))}\n')
+	line = f'{datetime.now().strftime("%Y-%m-%d %H:%M:%S")} - {level}: {_hide_token(str(message))}'
+	sys.stdout.write(line + "\n")
+	return line
+
+
+def _note(line):
+	if getattr(_failures, "lines", None) is None:
+		_failures.lines = deque(maxlen=FAILURES_KEPT)
+	_failures.lines.append(line)
+
+
+def recent_failures(even_shown=False):
+	"""
+	The errors and warnings this thread has logged since forget_failures,
+	oldest first. With `even_shown`, the last ones a message has shown when
+	there are none newer: for what keeps them, as a task's last run.
+	"""
+	lines = getattr(_failures, "lines", None) or (getattr(_failures, "shown", None) if even_shown else None)
+	return list(lines or ())
+
+
+def forget_failures(shown=False):
+	"""
+	At the start of something of its own: a thread goes from one user's press
+	to another's. Or because a message has `shown` them.
+	"""
+	_failures.shown = getattr(_failures, "lines", None) if shown else None
+	_failures.lines = None
 
 
 def debug(message):
@@ -42,8 +76,8 @@ def debug(message):
 
 
 def error(message):
-	_log("ERROR", message)
+	_note(_log("ERROR", message))
 
 
 def warning(message):
-	_log("WARNING", message)
+	_note(_log("WARNING", message))

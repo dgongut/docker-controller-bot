@@ -1,13 +1,14 @@
 # Named once, for FROM and for the label that says which base this is.
-ARG BASE_IMAGE=alpine:3.25.0
+ARG BASE_IMAGE=alpine:3.25.1
 FROM ${BASE_IMAGE}
 ARG BASE_IMAGE
 
-ARG VERSION=5.7.1
+ARG VERSION=5.8.0
 # The sha256 of the release's source zip, to build only what was released:
 #   --build-arg APP_SHA256=$(curl -fsSL https://github.com/dgongut/docker-controller-bot/archive/refs/tags/v<version>.zip | sha256sum | cut -d' ' -f1)
 # A tag can be moved; with this a moved one fails the build instead of
-# going into the image unnoticed.
+# going into the image unnoticed. .github/workflows/docker-image.yml, which is
+# what publishes the image, passes it always.
 ARG APP_SHA256
 
 # Standard OCI labels. The version comes from the same VERSION that picks the

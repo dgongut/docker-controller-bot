@@ -1,4 +1,4 @@
-FROM alpine:3.25.0
+FROM alpine:3.25.1
 
 ENV TZ=UTC \
     PYTHONUNBUFFERED=1

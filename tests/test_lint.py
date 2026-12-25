@@ -186,7 +186,9 @@ def test_no_string_uses_a_character_with_no_emoji_form():
 
 # The tags Telegram's HTML knows, the same as test_bot's _assert_telegram_html.
 TELEGRAM_TAGS = ("b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a",
-					"tg-spoiler", "span", "blockquote")
+					"tg-spoiler", "span", "blockquote",
+					# Of the rich messages: buttons.plain_html takes them out of the rest.
+					"h1", "h2", "h3", "h4", "table", "tr", "td", "details", "summary")
 
 
 def test_no_text_has_a_stray_angle_bracket():
@@ -422,12 +424,10 @@ HOST_SCOPED_TEXTS = (
 	"restart_loop", "restart_loop_stable",
 )
 
-# What counts as saying it, in either shape: `host_label()` in front, or
-# `host_suffix()` at the end for the messages that read as one statement — see
-# host_suffix's own docstring for which is which. The label is often computed
-# once at the top of a function that sends several of these, so the variable
-# holding it counts too.
-HOST_LABELLERS = ("host_label", "host_suffix", "{label}", "host_alias")
+# What counts as saying it: `host_label()` before the text, which is the only
+# way there is. The label is often computed once at the top of a function that
+# sends several of these, so the variable holding it counts too.
+HOST_LABELLERS = ("host_label", "host_line", "{label}", "host_alias")
 
 # Where a message reaches the user.
 DELIVERY = ("send_message", "send_message_to_notification_channel",
@@ -491,7 +491,7 @@ LOCK_HOLDERS = {
 	"host_registry.py": {"store", "logger", "docker", "paramiko", "shutil",
 							"threading", "time", "uuid", "json", "os",
 							"io", "select", "socket", "urllib", "signal",
-							"subprocess"},
+							"subprocess", "re"},
 }
 
 

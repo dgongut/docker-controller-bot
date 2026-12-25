@@ -3,7 +3,8 @@ Fragments of the bot's messages that depend only on what they show.
 
 Versions from and to, a container's line in a list of updates, the hosts
 those lists are grouped under, the comparison's notes about versions, a
-block of log lines, an exit code with the signal it stands for. Pure
+block of log lines, an exit code with the signal it stands for; and what the
+messages are laid out with: titles, lists, tables, parts that unfold. Pure
 functions of their arguments — and of the language and the configured
 hosts — so they are tested without a bot and reused by every message
 that shows the same thing, instead of each writing its own.
@@ -12,6 +13,7 @@ that shows the same thing, instead of each writing its own.
 import html
 import re
 import signal
+import time
 from datetime import datetime
 
 import requests
@@ -20,6 +22,60 @@ import host_registry
 from docker_update import is_major_upgrade
 from i18n import get_text
 from logger import debug
+
+# ============================================================================
+# LAYOUT
+# ============================================================================
+#
+# Tags of Telegram's rich messages, for the text of any message: buttons.py
+# sends it rich when it has one of these, and has a plain form for each. Their
+# contents are HTML already, so what comes from outside goes in escaped. An
+# item or a row is always one line, the breaks inside it being a <br>: a list
+# or a table too long for one message is cut between two of them.
+
+def title(text, level=2):
+	"""A title on a line of its own: 1 for the bot's own name, 2 for a message, 3 for a part of one."""
+	return f"<h{level}>{text}</h{level}>"
+
+
+def bullets(items):
+	return "\n".join(["<ul>"] + [f"<li>{_one_line(item)}</li>" for item in items] + ["</ul>"])
+
+
+def _one_line(content):
+	return str(content).replace("\n", "<br>")
+
+
+def table(rows, header=None):
+	"""Rows of cells. Under a header only when they do not say by themselves what they are, as two ports side by side."""
+	line = lambda cells, tag: "<tr>" + "".join(f"<{tag}>{_one_line(cell)}</{tag}>" for cell in cells) + "</tr>"
+	return "\n".join(["<table>"] + ([line(header, "th")] if header else []) + [line(row, "td") for row in rows] + ["</table>"])
+
+
+def folded(summary, content):
+	"""A part that shows only its summary until it is tapped."""
+	return f"<details><summary>{summary}</summary>\n{content}\n</details>"
+
+
+def footer(text):
+	return f"<footer>{text}</footer>"
+
+
+# The longest text Telegram takes for a date. Not documented: with one more it
+# refuses the message, rich or plain, with a DATE_TOO_LONG.
+DATE_TEXT_MAX = 31
+
+
+def time_ago(moment, text):
+	"""
+	How long ago `moment`, a Unix time, was: counted by the app of whoever
+	reads it, each time it is read. `text` is for one that cannot, and all
+	there is when it is too long to be a date.
+	"""
+	if len(text) > DATE_TEXT_MAX:
+		return text
+	return f'<tg-time unix="{int(moment)}" format="r">{text}</tg-time>'
+
 
 # The last lines of a container that failed, shown under the notice: enough
 # to read the error, short enough not to bury the chat.
@@ -56,6 +112,37 @@ def day_and_time(moment, now=None):
 	days = (moment.date() - (now or datetime.now()).date()).days
 	key = {0: "day_today", 1: "day_tomorrow", -1: "day_yesterday"}.get(days)
 	return get_text(key, moment.strftime("%H:%M")) if key else moment.strftime("%Y-%m-%d %H:%M")
+
+
+_CRON_ALIASES = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *"}
+
+
+def describe_cron(cron):
+	"""A cron in words, for the ones people write: "cada lunes a las 03:00". None for any other."""
+	fields = _CRON_ALIASES.get(cron, str(cron)).split()
+	if len(fields) != 5 or fields[3] != "*":
+		return None
+	minute, hour, day, _month, weekday = fields
+	every = lambda field, whole: next((int(n) for n in re.findall(r"^\*/([1-9]\d?)$", field) if int(n) > 1 and whole % int(n) == 0), None)
+	if hour == day == weekday == "*":
+		if every(minute, 60):
+			return get_text("cron_minutes", every(minute, 60))
+		if not re.fullmatch(r"[0-9]+", minute):
+			return None
+		hourly = get_text("schedule_every_hour")
+		return get_text("cron_hourly", int(minute)) if int(minute) else hourly[0].lower() + hourly[1:]
+	if day == weekday == "*" and re.fullmatch("0+", minute) and every(hour, 24):
+		return get_text("cron_hours", every(hour, 24))
+	if not re.fullmatch(r"[0-9]+", minute) or not re.fullmatch(r"[0-9]+", hour):
+		return None
+	at = f"{int(hour):02d}:{int(minute):02d}"
+	if day == weekday == "*":
+		return get_text("cron_daily", at)
+	if day == "*" and re.fullmatch("[0-7]", weekday):
+		return get_text("cron_weekly", get_text(f"weekday_{int(weekday) % 7}"), at)
+	if weekday == "*" and re.fullmatch(r"[0-9]+", day):
+		return get_text("cron_monthly", int(day), at)
+	return None
 
 
 def _telegram_width(char):
@@ -128,8 +215,8 @@ def image_age(days):
 def comparison_body(comparison):
 	"""
 	What the comparison before an update or a tag change says, under the
-	container's name: the version step, how old the new image is and how much
-	its size changes on one line; the warning of a major version; and where to
+	container's name: a table with the version step, how old the new image is
+	and how much its size changes; the warning of a major version; and where to
 	read more. What it used to say besides — both images' tags, dates, sizes
 	and digests, and the project's description — is the same every time or
 	nothing anyone compares by eye, and made it a screen long.
@@ -142,22 +229,20 @@ def comparison_body(comparison):
 	old, new = comparison.get('current_version'), comparison.get('new_version')
 	old_tag, new_tag = comparison.get('current_tag'), comparison.get('new_tag')
 	if comparison.get('current_digest') == comparison.get('new_digest'):
-		return (f"🏷️ <code>{e(str(old_tag))}</code> → <code>{e(str(new_tag))}</code>"
+		return (f"🏷️ {e(str(old_tag))} → {e(str(new_tag))}"
 				f"\n{get_text('update_same_image')}")
-	stacked = ""
-	parts = []
+	rows = []
 	if old or new:
-		if old and new and old != new and len(old) + len(new) > VERSION_STACK_THRESHOLD:
-			stacked = version_lines(old, new)
-		else:
-			parts.append(format_versions(old, new))
+		rows.append((get_text('update_version'), version_lines(old, new).lstrip("\n")))
 	elif old_tag != new_tag:
-		parts.append(f"<code>{e(str(old_tag))}</code> → <b><code>{e(str(new_tag))}</code></b>")
-	parts.append(image_age(comparison.get('new_age_days')))
+		rows.append(("Tag", f"{e(str(old_tag))} → <b>{e(str(new_tag))}</b>"))
+	age = image_age(comparison.get('new_age_days'))
+	if age:
+		created_at = comparison.get('new_created_at')
+		rows.append((get_text('update_published'), time_ago(created_at, age) if created_at else age))
 	if comparison.get('size_delta'):
-		parts.append(e(comparison['size_diff']))
-	parts = [part for part in parts if part]
-	lines = [f"⬆️ {' · '.join(parts)}{stacked}" if parts else f"⬆️{stacked}"]
+		rows.append((get_text('info_size'), e(comparison['size_diff'])))
+	lines = [table(rows)] if rows else []
 	if old and new and old != new and is_major_upgrade(old, new):
 		lines.append(get_text('update_major_short'))
 	links = []
@@ -212,10 +297,8 @@ def format_versions(old, new):
 	"""
 	old, new = (html.escape(v) if v else None for v in (old, new))
 	if old and new and old != new:
-		return f"<code>{old}</code> → <b><code>{new}</code></b>"
-	if old or new:
-		return f"<code>{old or new}</code>"
-	return ""
+		return f"{old} → <b>{new}</b>"
+	return old or new or ""
 
 
 # Two versions longer than this together go one under the other: side by
@@ -224,41 +307,47 @@ def format_versions(old, new):
 VERSION_STACK_THRESHOLD = 24
 
 
-def version_lines(old, new, indent="   "):
+def version_lines(old, new):
 	"""
 	The versions under a line: `old → new` on one line when they are short,
 	the old one, an arrow and the new one on three when they are not; ""
-	when the image says nothing. `indent` lines them up under what they
-	belong to — a container's name, or a bullet's text.
+	when the image says nothing.
 	"""
 	if old and new and old != new and len(old) + len(new) > VERSION_STACK_THRESHOLD:
-		return (f"\n{indent}<code>{html.escape(old)}</code>\n{indent} ↓"
-				f"\n{indent}<b><code>{html.escape(new)}</code></b>")
+		return f"\n{html.escape(old)}\n↓\n<b>{html.escape(new)}</b>"
 	text = format_versions(old, new)
-	return f"\n{indent}{text}" if text else ""
+	return f"\n{text}" if text else ""
 
 
 def container_line(name, old=None, new=None):
 	"""
-	One container in a list of updates: the whale, its name, and its
-	versions below. The host is the heading it goes under; see by_host.
+	One container in a list of updates: its name, and its versions or "".
+	The host is what it goes under; see by_host.
 	"""
-	return f"🐳 <b>{html.escape(str(name))}</b>{version_lines(old, new)}"
+	return html.escape(str(name)), version_lines(old, new).lstrip("\n")
 
 
 def by_host(entries):
 	"""
-	(host_id, line) pairs as one text, under a heading per host — or just
-	the lines with a single host, where there is no host to speak of. In the
-	order given: the lists are already walked host by host.
+	(host_id, container_line) pairs, each container under its host — or with
+	nothing over them with a single host, where there is no host to speak of.
+	In the order given: the lists are already walked host by host.
+
+	A table, with no header: a name and two versions say what they are. Only
+	the names when no version is known. The host in bold, not as a title: it
+	goes under the one that says what the list is, and has to look less.
 	"""
-	if host_registry.is_single_host():
-		return "\n".join(line for _, line in entries)
 	groups = {}
 	for host_id, line in entries:
 		groups.setdefault(host_id, []).append(line)
-	return "\n\n".join(f"🖥️ <b>{html.escape(host_registry.alias(host_id))}</b>\n" + "\n".join(lines)
-						for host_id, lines in groups.items())
+	blocks = []
+	for host_id, lines in groups.items():
+		names = [f"<b>{name}</b>" for name, _versions in lines]
+		shown = (table(lines) if any(versions for _name, versions in lines)
+				else bullets(names) if len(names) > 1 else names[0])
+		blocks.append(shown if host_registry.is_single_host()
+						else f"🖥️ <b>{html.escape(host_registry.alias(host_id))}</b>\n{shown}")
+	return "\n\n".join(blocks)
 
 
 # How many networks, ports or mounts /info lists before saying how many more:
@@ -293,7 +382,7 @@ def _capped(items, render):
 	"""Rendered lines for a list, cut at INFO_LIST_LIMIT with a count of the rest."""
 	lines = [render(item) for item in items[:INFO_LIST_LIMIT]]
 	if len(items) > INFO_LIST_LIMIT:
-		lines.append(f"   {get_text('info_more', len(items) - INFO_LIST_LIMIT)}")
+		lines.append(get_text('info_more', len(items) - INFO_LIST_LIMIT))
 	return lines
 
 
@@ -302,25 +391,20 @@ def _code(value):
 
 
 def _join(parts):
-	return "  ·  ".join(part for part in parts if part)
+	return " · ".join(part for part in parts if part)
 
 
 def render_container_info(info):
 	"""
 	The /info message, from what core gathered about a container.
 
-	Sections in the order someone looking at a container asks: is it up, what
-	runs, is there anything newer, how does the bot treat it, what does it
-	use, where is it reachable, what does it keep, what is it part of. One
+	In the order someone looking at a container asks: is it up, is there
+	anything newer, what does it use, where is it reachable. The rest —the
+	image, its networks, what it keeps, what it is part of— unfolds. A part
 	that has nothing to say is left out rather than shown empty.
 	"""
 	e = lambda value: html.escape(str(value))
-	sections = []
-
-	header = f"📦 <b>{e(info['name'])}</b>"
-	if info.get("host"):
-		header += f"  ·  🖥️ <b>{e(info['host'])}</b>"
-	sections.append(header)
+	now = time.time()
 
 	# State
 	status = info["status"]
@@ -329,36 +413,80 @@ def render_container_info(info):
 					}.get(status, ("🔴", "info_stopped"))
 	if info.get("own"):
 		emoji = "👑"
-	line = f"{emoji} <b>{get_text(key)}</b>"
-	since = info.get("since")
-	if since:
-		line += " " + get_text("info_since", human_duration(info["since_seconds"]), e(since))
-	state = [line]
+	state = f"<b>{get_text(key)}</b>"
+	if info.get("since"):
+		state += " · " + time_ago(now - info["since_seconds"], get_text("info_ago", human_duration(info["since_seconds"])))
+	parts = [title(f"{emoji} {e(info['name'])}"),
+				_join([f"🖥️ <b>{e(info['host'])}</b>" if info.get("host") else "", state])]
 	if status not in ("running", "paused", "restarting", "created"):
+		code = f"{get_text('info_exit_code')} <b>{e(info['exit_code_text'])}</b>" if info.get("exit_code_text") is not None else ""
 		if info.get("oom"):
-			state.append(f"   💥 {get_text('info_oom')} · {get_text('info_exit_code')} {_code(info['exit_code_text'])}")
-		elif info.get("exit_code_text") is not None:
-			state.append(f"   {get_text('info_exit_code').capitalize()} {_code(info['exit_code_text'])}")
+			parts.append(_join([f"💥 {get_text('info_oom')}", code]))
+		elif code:
+			parts.append(code[0].upper() + code[1:])
 	health = {"healthy": f"💚 {get_text('health_healthy')}", "unhealthy": f"💔 {get_text('health_unhealthy')}",
 				"starting": f"🟡 {get_text('health_starting')}"}.get(info.get("health"))
-	restarts = f"🔁 {get_text('info_restarts', info.get('restarts', 0))}"
-	state.append(f"   {_join([health, restarts])}")
+	parts.append(_join([health, f"🔁 {get_text('info_restarts', info.get('restarts', 0))}"]))
 	if info.get("restart_policy"):
-		state.append(f"   🔄 {get_text('info_restart_policy')}: {_code(info['restart_policy'])}")
-	sections.append("\n".join(state))
+		parts.append(f"🔄 {get_text('info_restart_policy')}: {e(info['restart_policy'])}")
+
+	# Pending update
+	if info.get("has_update"):
+		parts.append(title(f"⬆️ {get_text('info_update_available')}", 3) + version_lines(*(info.get("update_versions") or (None, None))))
+
+	# Resources
+	rows = []
+	stats = info.get("stats")
+	if stats:
+		cpu = f"{stats['cpu']:.1f}%"
+		if info.get("cpu_limit"):
+			cpu += f" ({get_text('info_limit')}: {info['cpu_limit']:g} CPU)"
+		rows.append(("CPU", cpu))
+		if stats.get("memory") is not None:
+			ram = human_bytes(stats["memory"])
+			if stats.get("memory_limit"):
+				ram += f" / {human_bytes(stats['memory_limit'])} ({stats['memory'] / stats['memory_limit'] * 100:.0f}%)"
+			rows.append(("RAM", ram))
+		if stats.get("rx") is not None:
+			rows.append((get_text("info_network_io"), f"↓ {human_bytes(stats['rx'])} · ↑ {human_bytes(stats['tx'])}"))
+		if stats.get("read") is not None:
+			rows.append((get_text("info_disk"), f"{human_bytes(stats['read'])} {get_text('info_read')} · {human_bytes(stats['write'])} {get_text('info_written')}"))
+		if stats.get("pids"):
+			rows.append((get_text("info_processes"), stats["pids"]))
+	elif info.get("cpu_limit") or info.get("memory_limit"):
+		no_limit = get_text("info_no_limit")
+		rows += [("CPU", f"{get_text('info_limit')}: {info['cpu_limit']:g}" if info.get("cpu_limit") else no_limit),
+					("RAM", f"{get_text('info_limit')}: {human_bytes(info['memory_limit'])}" if info.get("memory_limit") else no_limit)]
+	if info.get("gpu"):
+		rows.append((f"🎮 {get_text('info_gpu')}", e(info["gpu"])))
+	resources = [table(rows)] if rows else []
+	if info.get("privileged"):
+		resources.append(f"⚠️ {get_text('info_privileged')}")
+	elif info.get("all_capabilities"):
+		resources.append(f"⚠️ {get_text('info_all_capabilities')}")
+	if resources:
+		parts += [title(f"📊 {get_text('info_resources')}", 3)] + resources
+
+	# Where it is reachable
+	ports = info.get("ports") or []
+	if ports:
+		shown = ", ".join(_code(p) for p in ports[:INFO_LIST_LIMIT])
+		if len(ports) > INFO_LIST_LIMIT:
+			shown += f" {get_text('info_more', len(ports) - INFO_LIST_LIMIT)}"
+		parts += [title(f"🔌 {get_text('ports')}", 3), shown]
 
 	# Image
-	image = [f"🏷️ <b>{get_text('info_image')}</b>", f"   {_code(info['image'])}"]
+	image = [(get_text("project_name"), _code(info["image"]))]
 	if info.get("version"):
-		image.append(f"   {get_text('update_version')}: {_code(info['version'])}")
-	details = _join([f"{get_text('update_created')}: {e(info['image_created'])}" if info.get("image_created") else "",
-						e(info["image_size"]) if info.get("image_size") else "",
-						_code(info["image_digest"]) if info.get("image_digest") else ""])
-	if details:
-		image.append(f"   {details}")
+		image.append((get_text("update_version"), e(info["version"])))
+	if info.get("image_created"):
+		image.append((get_text("update_created"), e(info["image_created"])))
+	if info.get("image_size"):
+		image.append((get_text("info_size"), e(info["image_size"])))
 	if info.get("foreign_platform"):
-		image.append(f"   🔄 {get_text('info_architecture')}: "
-						f"{get_text('info_architecture_foreign', _code(info['foreign_platform']), _code(info['host_architecture']))}")
+		image.append((get_text("info_architecture"), get_text("info_architecture_foreign", e(info["foreign_platform"]), e(info["host_architecture"]))))
+	if info.get("image_digest"):
+		image.append(("ID", _code(info["image_digest"])))
 	links = []
 	if info.get("release_notes_url"):
 		# The page of this version when there is one; otherwise the list of
@@ -367,93 +495,47 @@ def render_container_info(info):
 		links.append(f"📋 <a href=\"{html.escape(info['release_notes_url'], quote=True)}\">{get_text(key)}</a>")
 	if info.get("registry_url"):
 		links.append(f"🔗 <a href=\"{html.escape(info['registry_url'], quote=True)}\">{e(info.get('registry_name') or info['registry_url'])}</a>")
-	if links:
-		image.append(f"   {_join(links)}")
-	sections.append("\n".join(image))
-
-	# Pending update
-	if info.get("has_update"):
-		old, new = info.get("update_versions") or (None, None)
-		sections.append(f"⬆️ <b>{get_text('info_update_available')}</b>{version_lines(old, new)}")
-
-	# How the bot treats it. What it does with a new version is not here but
-	# on the button below the message, which can also change it: said in both
-	# places, it was read twice, the way /settings used to be.
-	bot = [f"🤖 <b>{get_text('info_bot')}</b>"]
-	if info.get("update_mode") != "ignore" and info.get("last_check_seconds") is not None:
-		bot.append(f"   🕐 {get_text('info_last_check')}: {get_text('info_ago', human_duration(info['last_check_seconds']))}")
-	for name, cron in info.get("schedules") or []:
-		bot.append(f"   ⏰ {get_text('info_schedule')}: <i>{e(name)}</i> · {_code(cron)}")
-	if len(bot) > 1:
-		sections.append("\n".join(bot))
-
-	# Resources
-	resources = []
-	stats = info.get("stats")
-	if stats:
-		cpu = f"CPU: {stats['cpu']:.1f}%"
-		if info.get("cpu_limit"):
-			cpu += f" ({get_text('info_limit')}: {info['cpu_limit']:g} CPU)"
-		ram = None
-		if stats.get("memory") is not None:
-			ram = f"RAM: {human_bytes(stats['memory'])}"
-			if stats.get("memory_limit"):
-				ram += f" / {human_bytes(stats['memory_limit'])} ({stats['memory'] / stats['memory_limit'] * 100:.0f}%)"
-		resources.append(f"   {_join([cpu, ram])}")
-		io = _join([f"{get_text('info_network_io')}: ↓ {human_bytes(stats['rx'])}  ↑ {human_bytes(stats['tx'])}" if stats.get("rx") is not None else "",
-					f"{get_text('info_disk')}: {human_bytes(stats['read'])} {get_text('info_read')}, {human_bytes(stats['write'])} {get_text('info_written')}" if stats.get("read") is not None else "",
-					f"{get_text('info_processes')}: {stats['pids']}" if stats.get("pids") else ""])
-		if io:
-			resources.append(f"   {io}")
-	elif info.get("cpu_limit") or info.get("memory_limit"):
-		resources.append(f"   {get_text('info_limits')}: " + _join([
-			f"CPU {info['cpu_limit']:g}" if info.get("cpu_limit") else f"CPU {get_text('info_no_limit')}",
-			f"RAM {human_bytes(info['memory_limit'])}" if info.get("memory_limit") else f"RAM {get_text('info_no_limit')}"]))
-	if info.get("gpu"):
-		resources.append(f"   🎮 {get_text('info_gpu')} ({e(info['gpu'])})")
-	if info.get("privileged"):
-		resources.append(f"   ⚠️ {get_text('info_privileged')}")
-	elif info.get("all_capabilities"):
-		resources.append(f"   ⚠️ {get_text('info_all_capabilities')}")
-	if resources:
-		sections.append("\n".join([f"📊 <b>{get_text('info_resources')}</b>"] + resources))
+	parts.append(folded(f"🏷️ {get_text('info_image')}", "\n".join([table(image)] + ([_join(links)] if links else []))))
 
 	# Network
 	network = []
 	if info.get("network_of"):
-		network.append(f"   🔒 {get_text('info_uses_network_of')}: {_code(info['network_of'])}")
+		network.append(f"🔒 {get_text('info_uses_network_of')}: {_code(info['network_of'])}")
 	elif info.get("network_mode"):
-		network.append(f"   {_code(info['network_mode'])}")
-	network += _capped(info.get("networks") or [], lambda n: f"   {_code(n[0])}: {e(n[1])}" if n[1] else f"   {_code(n[0])}")
+		network.append(_code(info["network_mode"]))
+	network += _capped(info.get("networks") or [], lambda n: f"{e(n[0])}: {_code(n[1])}" if n[1] else e(n[0]))
 	if info.get("shared_by"):
-		network.append(f"   🔒 {get_text('info_network_shared_by')}: " + ", ".join(_code(n) for n in info["shared_by"]))
-	ports = info.get("ports") or []
-	if ports:
-		shown = ", ".join(_code(p) for p in ports[:INFO_LIST_LIMIT])
-		if len(ports) > INFO_LIST_LIMIT:
-			shown += f" {get_text('info_more', len(ports) - INFO_LIST_LIMIT)}"
-		network.append(f"   {get_text('ports')}: {shown}")
+		network.append(f"🔒 {get_text('info_network_shared_by')}: " + ", ".join(e(n) for n in info["shared_by"]))
 	if network:
-		sections.append("\n".join([f"🌐 <b>{get_text('info_network')}</b>"] + network))
+		parts.append(folded(f"🌐 {get_text('info_network')}", bullets(network)))
 
 	# Storage
 	mounts = info.get("mounts") or []
 	if mounts:
-		def mount_line(mount):
-			source, target, read_only = mount
-			line = f"   {_code(source)} → {_code(target)}"
-			return f"{line} ({get_text('info_read_only')})" if read_only else line
-		sections.append("\n".join([f"💽 <b>{get_text('info_storage')}</b>"] + _capped(mounts, mount_line)))
+		shown = table((_code(source), _code(target) + (f" ({get_text('info_read_only')})" if read_only else ""))
+						for source, target, read_only in mounts[:INFO_LIST_LIMIT])
+		if len(mounts) > INFO_LIST_LIMIT:
+			shown += f"\n{get_text('info_more', len(mounts) - INFO_LIST_LIMIT)}"
+		parts.append(folded(f"💽 {get_text('info_storage')}", shown))
 
 	# Compose
 	if info.get("compose_project"):
-		compose = [f"🧩 <b>Compose</b>: {get_text('info_compose_project', _code(info['compose_project']), _code(info.get('compose_service') or '?'))}"]
-		relations = _join([
-			f"🔗 {get_text('info_depends_on')}: " + ", ".join(_code(d) for d in info["depends_on"]) if info.get("depends_on") else "",
-			f"{get_text('info_dependents')}: " + ", ".join(_code(d) for d in info["dependents"]) if info.get("dependents") else ""])
-		if relations:
-			compose.append(f"   {relations}")
-		sections.append("\n".join(compose))
+		compose = [get_text('info_compose_project', f"<b>{e(info['compose_project'])}</b>", f"<b>{e(info.get('compose_service') or '?')}</b>")]
+		for key, names in (("info_depends_on", info.get("depends_on")), ("info_dependents", info.get("dependents"))):
+			if names:
+				compose.append(f"{get_text(key)}: " + ", ".join(e(name) for name in names))
+		parts.append(folded("🧩 Compose", bullets(compose)))
 
-	sections.append(f"🆔 {_code(info['short_id'])}" + (f"  ·  {get_text('info_container_created', e(info['created']))}" if info.get("created") else ""))
-	return "\n\n".join(sections)
+	# What the bot does with it on a schedule. What it does with a new version
+	# is not here but on the button below the message, which can also change
+	# it: said in both places, it was read twice, the way /settings used to be.
+	if info.get("schedules"):
+		parts.append(folded(f"⏰ {get_text('info_schedule')}", bullets(f"{e(name)} · {describe_cron(cron) or _code(cron)}" for name, cron in info["schedules"])))
+
+	last_check = ""
+	if info.get("update_mode") != "ignore" and info.get("last_check_seconds") is not None:
+		seconds = info["last_check_seconds"]
+		last_check = f"🕐 {get_text('info_last_check')}: {time_ago(now - seconds, get_text('info_ago', human_duration(seconds)))}"
+	parts.append(footer("<br>".join(filter(None, (
+		_join([f"🆔 {_code(info['short_id'])}", get_text('info_container_created', e(info['created'])) if info.get("created") else ""]), last_check)))))
+	return "\n".join(parts)

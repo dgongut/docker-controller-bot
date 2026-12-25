@@ -18,6 +18,7 @@ over to it, so the two do not import each other in a circle.
 
 import functools
 import html
+import re
 import queue
 import threading
 import time
@@ -26,14 +27,15 @@ from datetime import datetime, timedelta
 from croniter import croniter
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+import buttons
 import core
 import host_registry
 import store
 from callback_registry import callback
 from config import SCHEDULE_ACTION_FIELDS, SCHEDULE_ACTIONS, SCHEDULE_PRUNE_TYPES, SHOW_OUTPUT_FAILURES
-from formatting import day_and_time
+from formatting import day_and_time, describe_cron, footer, table, time_ago, title
 from i18n import get_text
-from logger import debug, error, warning
+from logger import debug, error, forget_failures, recent_failures, warning
 from schedule_manager import ScheduleError, clean, fields_of
 
 # ============================================================================
@@ -76,8 +78,9 @@ def show_output_text(value):
 
 def show_output_question(action):
 	"""The question that asks for show_output, with what its third answer means for `action`."""
-	hint = "schedule_show_output_failures_prune" if action == "prune" else "schedule_show_output_failures_exec"
-	return f"{get_text('schedule_ask_show_output')}\n<i>{get_text(hint)}</i>"
+	hint, asked = (("schedule_show_output_failures_prune", "schedule_ask_show_output_prune") if action == "prune"
+					else ("schedule_show_output_failures_exec", "schedule_ask_show_output"))
+	return f"{get_text(asked)}\n<i>{get_text(hint)}</i>"
 
 
 def field_text(field, task):
@@ -89,14 +92,96 @@ def field_text(field, task):
 		# Said beside it, from the moment it is typed: a cron that means
 		# something else than intended is the usual mistake, and this is
 		# where it shows.
-		return f"<code>{html.escape(value)}</code> ({next_run_text(value)})"
-	if field in ("cron", "command"):
+		return f"{cron_text(value)} ({next_run_text(value)})"
+	if field == "cron":
+		return cron_text(str(value))
+	if field == "command":
 		return f"<code>{html.escape(str(value))}</code>"
 	if field == "prune_type":
 		return get_text(f"schedule_prune_{value}")
 	if field == "show_output":
 		return show_output_text(value)
 	return html.escape(str(value))
+
+
+def cron_text(cron):
+	"""A cron, after what it says when that can be put in words."""
+	return " · ".join(filter(None, (describe_cron(cron), f"<code>{html.escape(cron)}</code>")))
+
+
+# ----------------------------------------------------------------------------
+# When, without knowing cron
+# ----------------------------------------------------------------------------
+#
+# How often, then the day when it takes one, then the time: `state["when"]` has
+# what has been picked so far, as ["week", "d1"]. Typing it is always possible.
+
+HOURLY, AT_BOOT = "0 * * * *", "@reboot"
+
+
+def _waits_for_hour(steps):
+	return steps[:1] == ["day"] or len(steps) == 2
+
+
+def when_question(state):
+	"""What asks for the cron, a step at a time, and its buttons."""
+	steps = state.get("when") or []
+	markup = InlineKeyboardMarkup(row_width=2)
+	pick = lambda text, value: InlineKeyboardButton(text, callback_data=f"schedWhen|{value}")
+	if not steps:
+		markup.add(*[pick(get_text(key), value) for key, value in (
+			("schedule_every_hour", "hour"), ("schedule_every_day", "day"),
+			("schedule_every_week", "week"), ("schedule_every_month", "month"))])
+		markup.row(pick(get_text("schedule_at_boot"), "boot"))
+		return core.typed_prompt("schedule_ask_cron"), markup
+	if _waits_for_hour(steps):
+		markup.row_width = 4
+		markup.add(*[pick(f"{hour:02d}:00", f"h{hour}") for hour in range(24)])
+		return core.typed_prompt("schedule_ask_hour"), markup
+	if steps[0] == "week":
+		# From Monday. A cron's week begins on Sunday, its 0.
+		markup.add(*[pick(get_text(f"weekday_{day}").capitalize(), f"d{day}") for day in (1, 2, 3, 4, 5, 6, 0)])
+		return get_text("schedule_ask_weekday"), markup
+	# Up to the 28th: with a later one there are months it would not run.
+	markup.row_width = 7
+	markup.add(*[pick(str(day), f"d{day}") for day in range(1, 29)])
+	return get_text("schedule_ask_month_day"), markup
+
+
+def when_cron(steps, hour, minute=0):
+	day = steps[1][1:] if len(steps) == 2 else "*"
+	return f"{minute} {hour} {day if steps[0] == 'month' else '*'} * {day if steps[0] == 'week' else '*'}"
+
+
+def typed_when(raw, state):
+	"""What was typed for the cron: a time is of the day being picked, or of every day."""
+	time_of_day = re.fullmatch(r"([01]?[0-9]|2[0-3]):([0-5][0-9])", str(raw).strip())
+	steps = state.get("when") or ["day"]
+	return when_cron(steps, int(time_of_day[1]), int(time_of_day[2])) if time_of_day and _waits_for_hour(steps) else raw
+
+
+def pick_when(user_id, state, value):
+	"""A button of when_question. Asks for the next step, or answers with the cron."""
+	steps = state.get("when") or []
+	days = {"week": range(7), "month": range(1, 29)}.get(steps[0]) if len(steps) == 1 else None
+	number = int(value[1:]) if re.fullmatch(r"[dh][0-9]{1,2}", str(value)) else None
+	cron = None
+	if not steps and value in ("day", "week", "month"):
+		steps = [value]
+	elif not steps and value in ("hour", "boot"):
+		cron = HOURLY if value == "hour" else AT_BOOT
+	elif days and value[0] == "d" and number in days:
+		steps = steps + [value]
+	elif steps and _waits_for_hour(steps) and number is not None and value[0] == "h" and number < 24:
+		cron = when_cron(steps, number)
+	else:
+		refuse(get_text("error_invalid_selection"))
+		return
+	if cron:
+		answer(user_id, state, cron)
+	else:
+		state["when"] = steps
+		ask(user_id, state)
 
 
 def next_run_text(cron):
@@ -112,18 +197,24 @@ OUTCOME_ICONS = {"ok": "✅", "running": "⏳", "skipped": "⏭️", "failed": "
 _runs_lock = threading.Lock()
 
 
+# How much of the log a failed run keeps, in state.json. The end says why.
+RUN_LOG_MAX_CHARS = 1000
+
+
 def record_run(task_id, outcome, reason=None, *args):
 	"""
 	Notes how a task's last run went, for its details to say.
 
 	In the bot's state rather than with the tasks: it is what happened, not
 	what was asked for. The reason is a text key and its arguments, so it
-	reads in whatever language the bot speaks when it is shown.
+	reads in whatever language the bot speaks when it is shown. A failure
+	keeps what the log said of it too: it is noted on the thread it failed on.
 	"""
+	log = "\n".join(recent_failures(even_shown=True))[-RUN_LOG_MAX_CHARS:] if outcome == "failed" else ""
 	with _runs_lock:
 		runs = dict(store.state_get("schedule_runs") or {})
 		runs[str(task_id)] = {"at": time.time(), "outcome": outcome, "reason": reason,
-								"args": [str(arg) for arg in args]}
+								"args": [str(arg) for arg in args], **({"log": log} if log else {})}
 		store.state_set("schedule_runs", runs)
 
 
@@ -148,7 +239,7 @@ def last_run_text(task):
 	"""When the task last ran and how it went, or None when it has not run yet."""
 	run = (store.state_get("schedule_runs") or {}).get(str(task["id"]))
 	try:
-		text = f"{day_and_time(datetime.fromtimestamp(run['at']))} · {OUTCOME_ICONS[run['outcome']]}"
+		text = f"{time_ago(run['at'], day_and_time(datetime.fromtimestamp(run['at'])))} · {OUTCOME_ICONS[run['outcome']]}"
 		if run.get("reason"):
 			text += f" {get_text(run['reason'], *run.get('args') or [])}"
 		return text
@@ -157,37 +248,39 @@ def last_run_text(task):
 		return None
 
 
-def state_lines(task):
+def last_run_log(task):
+	"""What the bot's log said when the task last failed, to go under its details, or ""."""
+	log = ((store.state_get("schedule_runs") or {}).get(str(task["id"])) or {}).get("log")
+	return f"\n{core.folded_log(log)}" if isinstance(log, str) and log else ""
+
+
+def state_rows(task):
 	"""Whether it is on, and how it went the last time."""
-	lines = [status_line(task)]
+	key, icon = ("schedule_status_enabled", "🟢") if task["enabled"] else ("schedule_status_disabled", "🔴")
+	rows = [(get_text("schedule_label_status"), f"{icon} {get_text(key)}")]
 	last = last_run_text(task)
 	if last:
-		lines.append(f"<b>{get_text('schedule_label_last')}:</b> {last}")
-	return lines
+		rows.append((get_text("schedule_label_last"), last))
+	return rows
 
 
-def task_lines(task, skip=()):
+def task_rows(task, skip=()):
 	"""
-	One line per field the task has, in the order they are asked.
+	A row of a table per field the task has, in the order they are asked.
 
 	The one drawing of a task: the questions, the list and the details used to
 	draw it each their own way, and a change reached one of them and not the
 	others. A half-made task draws what it has so far. The host is left out
 	with a single host, where it says nothing, unless it no longer exists.
 	"""
-	lines = []
+	rows = []
 	for field in fields_in_order(task.get("action")):
 		if field in skip or task.get(field) is None:
 			continue
 		if field == "host" and not host_worth_showing(task):
 			continue
-		lines.append(f"<b>{get_text(f'schedule_label_{field}')}:</b> {field_text(field, task)}")
-	return lines
-
-
-def status_line(task):
-	key, icon = ("schedule_status_enabled", "🟢") if task["enabled"] else ("schedule_status_disabled", "🔴")
-	return f"<b>{get_text('schedule_label_status')}:</b> {icon} {get_text(key)}"
+		rows.append((get_text(f"schedule_label_{field}"), field_text(field, task)))
+	return rows
 
 
 def editable_fields(task):
@@ -207,8 +300,8 @@ def editable_fields(task):
 # SCREENS
 # ============================================================================
 
-def button(text_key, data):
-	return InlineKeyboardButton(get_text(text_key), callback_data=data)
+def button(text_key, data, style=None):
+	return InlineKeyboardButton(get_text(text_key), callback_data=data, style=style)
 
 
 def add_page(markup, buttons, page, page_data, row_width=1):
@@ -235,23 +328,27 @@ def add_page(markup, buttons, page, page_data, row_width=1):
 		markup.row(*arrows)
 
 
+def refuse(message):
+	"""Says why something about a task cannot be done, with the way back to the menu of all of them."""
+	return core.dead_end(message, back="schedMenu")
+
+
 def send_menu():
 	"""The /schedule menu: every task, and what can be done with them."""
 	tasks = core.schedule_manager.all()
 	parts = [get_text("schedule_menu_title")]
 	if tasks:
-		parts.append(f"<b>{get_text('schedule_current_schedules')}</b>")
 		for number, task in enumerate(tasks, 1):
-			lines = state_lines(task) + task_lines(task, skip=("name",))
-			parts.append(f"<b>{number}. {html.escape(task['name'])}</b>\n" + "\n".join(f"  {line}" for line in lines))
+			parts.append(f"{title(f'{number}. ' + html.escape(task['name']), 3)}\n{table(state_rows(task) + task_rows(task, skip=('name',)))}")
 	else:
 		parts.append(get_text("schedule_no_schedules"))
 
 	markup = InlineKeyboardMarkup(row_width=1)
-	markup.add(button("schedule_button_add", "schedAdd"),
-				button("schedule_button_edit", "schedPick|edit"),
-				button("schedule_button_delete", "schedPick|delete"),
-				button("button_close", "cerrar"))
+	markup.add(button("schedule_button_add", "schedAdd"))
+	if tasks:
+		markup.add(button("schedule_button_edit", "schedPick|edit"),
+					button("schedule_button_delete", "schedPick|delete", buttons.RED))
+	markup.add(button("button_close", "cerrar"))
 	# Split like any long listing: past 4096 characters, about twenty tasks,
 	# Telegram refused the menu and with it the only way to manage them.
 	core.send_split_message("\n\n".join(parts), reply_markup=markup)
@@ -263,7 +360,8 @@ PICK_TARGETS = {"edit": "schedOpen", "delete": "schedDelete"}
 
 def pick_markup(purpose, page=0):
 	markup = InlineKeyboardMarkup()
-	numbered = [InlineKeyboardButton(str(number), callback_data=f"{PICK_TARGETS[purpose]}|{task['id']}")
+	# To delete, all red. To edit, whether each one is on.
+	numbered = [buttons.state_button(str(number), purpose != "delete" and task["enabled"], f"{PICK_TARGETS[purpose]}|{task['id']}")
 				for number, task in enumerate(core.schedule_manager.all(), 1)]
 	add_page(markup, numbered, page, lambda n: f"schedPickPage|{purpose}|{n}", row_width=5)
 	# Back to the menu it was opened from. With only a way to close, the Back a
@@ -275,16 +373,16 @@ def send_pick_list(purpose):
 	"""The numbered list to choose a task from, to edit or to delete it."""
 	tasks = core.schedule_manager.all()
 	if not tasks:
-		core.send_message(message=get_text("schedule_no_schedules"))
+		refuse(get_text("schedule_no_schedules"))
 		return
 	header = get_text("schedule_select_to_edit" if purpose == "edit" else "schedule_select_to_delete")
-	names = "\n".join(f"{number}. <code>{html.escape(task['name'])}</code>" for number, task in enumerate(tasks, 1))
-	core.send_split_message(f"{header}\n\n{names}", reply_markup=pick_markup(purpose))
+	names = "\n".join(f"<b>{number}.</b> {html.escape(task['name'])}" for number, task in enumerate(tasks, 1))
+	core.send_split_message(f"{header}\n{names}", reply_markup=pick_markup(purpose))
 
 
 def send_task(task):
 	"""A task's details, with a button for each thing about it that can change."""
-	lines = [f"<b>{html.escape(task['name'])}</b>", ""] + state_lines(task) + task_lines(task, skip=("name",))
+	text = f"{title('⏰ ' + html.escape(task['name']))}\n{table(state_rows(task) + task_rows(task, skip=('name',)))}"
 	markup = InlineKeyboardMarkup(row_width=1)
 	for field in editable_fields(task):
 		markup.add(button(f"schedule_edit_{field}", f"schedField|{task['id']}|{field}"))
@@ -293,14 +391,14 @@ def send_task(task):
 	# Saying what it asks for, not "the other one": two taps on a button that
 	# flipped the task switched it off and back on.
 	if task["enabled"]:
-		markup.add(button("schedule_button_disable", f"schedSwitch|{task['id']}|off"))
+		markup.add(button("schedule_button_disable", f"schedSwitch|{task['id']}|off", buttons.RED))
 	else:
-		markup.add(button("schedule_button_enable", f"schedSwitch|{task['id']}|on"))
+		markup.add(button("schedule_button_enable", f"schedSwitch|{task['id']}|on", buttons.GREEN))
 	# Back to the list the task was picked from, one step, as every other Back.
 	# With only a way to close, the Back of a screen opened from /start took
 	# its place, and that one goes all the way to /start: two screens too far.
 	core._add_navigation(markup, "schedPick|edit")
-	core.send_message(message="\n".join(lines) + f"\n\n{get_text('schedule_edit_what')}", reply_markup=markup)
+	core.send_message(message=f"{text}{last_run_log(task)}\n{get_text('schedule_edit_what')}", reply_markup=markup)
 
 
 def switch(task, enable):
@@ -315,7 +413,7 @@ def switch(task, enable):
 		return
 	task = core.schedule_manager.update(task["id"], enabled=enable)
 	if task is None:
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 		return
 	core.send_message(message=get_text("schedule_enabled" if enable else "schedule_disabled", html.escape(task["name"])))
 	send_task(task)
@@ -323,15 +421,14 @@ def switch(task, enable):
 
 def ask_delete(task):
 	"""Asks before deleting: a cron and a command typed long ago are not easily written again."""
-	markup = InlineKeyboardMarkup(row_width=1)
-	markup.add(button("button_confirm", f"schedDeleteYes|{task['id']}"), button("button_cancel", "cerrar"))
+	markup = core.create_confirm_keyboard(f"schedDeleteYes|{task['id']}", back_callback="schedPick|delete", style=buttons.RED)
 	core.send_message(message=get_text("schedule_delete_confirm", html.escape(task["name"])), reply_markup=markup)
 
 
 def delete(task_id):
 	removed = core.schedule_manager.delete(task_id)
 	if removed is None:
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 		return
 	forget_run(task_id)
 	core.send_message(message=get_text("schedule_deleted", html.escape(removed["name"])))
@@ -399,17 +496,22 @@ def forget_state(user_id):
 	core.delete_cache_item(f"schedule_state_{user_id}")
 
 
-def close(user_id, state):
+def close(user_id, state, superseded=False):
 	"""
-	Ends a question: forgets it and takes its message away.
+	Ends a question: forgets it and leaves its message for what comes next,
+	which takes it away when nothing does.
 
 	Every way a question ends goes through here. An edit answered by typing
 	used to forget the question and leave it on screen, with a Cancel that no
-	longer cancelled anything.
+	longer cancelled anything. One `superseded` by another question is just
+	deleted: the new one goes on the message it was opened from.
 	"""
 	forget_state(user_id)
 	if state.get("prompt"):
-		core.delete_message(state["prompt"])
+		if superseded:
+			core.delete_message(state["prompt"])
+		else:
+			core.leave_message(state["prompt"])
 	# The task or the menu shown next goes back to where this was opened from.
 	core.hand_over_start_menu(core.get_reply_chat_id(), state.get("origin"))
 
@@ -418,9 +520,19 @@ def answer_button(text, value):
 	return InlineKeyboardButton(text, callback_data=f"schedAnswer|{value}")
 
 
+def add_way_out(markup):
+	"""
+	The last row of a question: back one step, and out. Its own Close rather
+	than `cerrar`, which leaves the question open: the admin's next loose
+	message was then taken as the answer.
+	"""
+	markup.row(button("button_back", "schedBack"), button("button_close", "schedCancel"))
+	return markup
+
+
 def containers():
-	"""The containers a task can act on, on every host that answers, as [host, name]. Never the bot's own."""
-	return [[entry["id"], container.name]
+	"""The containers a task can act on, on every host that answers, as [host, name, icon]. Never the bot's own."""
+	return [[entry["id"], container.name, core.get_status_emoji(container.status, container.name, container, entry["id"])]
 			for entry, _owner, listed in core.hosts_with_containers()
 			for container in listed
 			if not core.is_own_container(entry["id"], container.id, container.name)]
@@ -429,39 +541,41 @@ def containers():
 def container_markup(state):
 	markup = InlineKeyboardMarkup()
 	single = host_registry.is_single_host()
-	choices = [answer_button(name if single else f"{name} · {host_registry.alias(host)}", index)
-				for index, (host, name) in enumerate(state["choices"])]
-	add_page(markup, choices, state.get("page"), lambda n: f"schedPage|{n}")
-	markup.row(button("button_cancel", "schedCancel"))
-	return markup
+	# The icon may be missing: the question was asked by a version without it.
+	choices = [answer_button(" ".join(icon + [name if single else f"{name} · {host_registry.alias(host)}"]), index)
+				for index, (host, name, *icon) in enumerate(state["choices"])]
+	add_page(markup, choices, state.get("page"), lambda n: f"schedPage|{n}", row_width=core.button_columns())
+	return add_way_out(markup)
 
 
 def question(field, task, state):
 	"""What asks for `field`, and the buttons that answer it."""
 	if field == "container":
 		return get_text("schedule_ask_container"), container_markup(state)
+	if field == "cron":
+		text, markup = when_question(state)
+		return text, add_way_out(markup)
 	markup = InlineKeyboardMarkup(row_width=2)
 	if field in TYPED:
 		text = core.typed_prompt(TYPED[field])
 	elif field == "action":
 		# The token on the button, because it is the vocabulary of the feature,
 		# and what each one does, in the user's language, beside it.
-		text = get_text("schedule_ask_action") + "\n\n" + "\n".join(
-			f"<code>{action}</code> · {get_text(f'schedule_action_{action}')}" for action in SCHEDULE_ACTIONS)
+		text = get_text("schedule_ask_action") + "\n" + table(
+			(f"<b>{action}</b>", get_text(f"schedule_action_{action}")) for action in SCHEDULE_ACTIONS)
 		markup.add(*[answer_button(action, action) for action in SCHEDULE_ACTIONS])
 	elif field == "prune_type":
 		text = get_text("schedule_ask_prune_type")
 		markup.add(*[answer_button(get_text(f"schedule_prune_{kind}"), kind) for kind in SCHEDULE_PRUNE_TYPES])
 	elif field == "host":
-		text = get_text("pick_a_host")
+		text = title(f"🖥️ {get_text('pick_a_host')}", 3)
 		for entry in host_registry.hosts():
 			markup.row(answer_button(f"🖥️ {entry.get('alias') or entry['id']}", entry["id"]))
 	elif field == "show_output":
 		text = show_output_question(task.get("action"))
-		markup.add(button("button_yes", "schedAnswer|yes"), button("button_no", "schedAnswer|no"))
+		markup.add(button("button_yes", "schedAnswer|yes", buttons.GREEN), button("button_no", "schedAnswer|no", buttons.RED))
 		markup.row(button("button_show_output_failures", "schedAnswer|failures"))
-	markup.row(button("button_cancel", "schedCancel"))
-	return text, markup
+	return text, add_way_out(markup)
 
 
 def task_of(state):
@@ -481,35 +595,35 @@ def ask(user_id, state, error_key=None):
 	if task is None:
 		# Deleted while it was being edited.
 		close(user_id, state)
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 		return
 	if field == "container" and not state.get("choices"):
 		state["choices"], state["page"] = containers(), 0
 		if not state["choices"]:
 			close(user_id, state)
-			core.send_message(message=get_text("error_no_containers_available"))
+			refuse(get_text("error_no_containers_available"))
 			return
 
 	if field == "confirm":
-		text = get_text("schedule_confirm_title") + "\n\n" + "\n".join(task_lines(task))
-		markup = InlineKeyboardMarkup(row_width=2)
+		text = get_text("schedule_confirm_title") + "\n" + table(task_rows(task))
+		markup = InlineKeyboardMarkup(row_width=1)
 		# What the button does, not "Sí": the title above asks nothing, and a
 		# task is saved active.
-		markup.add(button("schedule_button_save", "schedConfirm"), button("button_cancel", "schedCancel"))
+		markup.add(button("schedule_button_save", "schedConfirm", buttons.GREEN))
+		add_way_out(markup)
 	else:
 		asked, markup = question(field, task, state)
 		if state.get("task_id") is None:
 			# What has been answered so far, above the question, growing
 			# downwards as the answers come in.
-			text = "\n\n".join(part for part in ("\n".join(task_lines(task)), asked) if part)
+			answered = task_rows(task)
+			text = f"{table(answered)}\n{asked}" if answered else asked
 		else:
-			text = (f"<b>{get_text(f'schedule_edit_{field}')}</b>\n\n{asked}\n\n"
-					f"<i>{get_text('current_value')}: {field_text(field, task)}</i>")
+			text = f"{asked}\n{footer(get_text('current_value') + ': ' + field_text(field, task))}"
 	if error_key:
 		text = f"<b>{get_text(error_key)}</b>\n\n{text}"
 
-	if state.get("prompt"):
-		core.delete_message(state["prompt"])
+	core.leave_message(state.get("prompt"))
 	sent = core.send_message(message=text, reply_markup=markup)
 	if sent:
 		state["prompt"] = sent.message_id
@@ -548,7 +662,7 @@ def start(user_id, state):
 	state["origin"] = core.pending_start_origin()
 	previous = load_state(user_id)
 	if previous:
-		close(user_id, previous)
+		close(user_id, previous, superseded=True)
 	core.withdraw_start_menu()
 	if state["asking"]:
 		ask(user_id, state)
@@ -563,7 +677,7 @@ def changes_for(field, raw, state):
 		index = int(raw) if str(raw).isdecimal() else -1
 		if not 0 <= index < len(choices):
 			raise ScheduleError("error_invalid_selection", field)
-		host, name = choices[index]
+		host, name, *_icon = choices[index]
 		return {"host": clean("host", host), "container": clean("container", name)}
 	if field == "show_output":
 		if raw not in SHOW_OUTPUT_CHOICES:
@@ -572,6 +686,8 @@ def changes_for(field, raw, state):
 	if field == "host" and host_registry.host(raw) is None:
 		# Removed since the list was drawn: the task would go where it cannot run.
 		raise ScheduleError("error_invalid_selection", field)
+	if field == "cron":
+		raw = typed_when(raw, state)
 	return {field: clean(field, raw, typed=True)}
 
 
@@ -580,10 +696,13 @@ def answer(user_id, state, raw):
 	field = state["asking"]
 	try:
 		changes = changes_for(field, raw, state)
+		state.pop("when", None)
 		if state.get("task_id") is None:
 			if field == "name" and core.schedule_manager.name_taken(changes["name"]):
 				raise ScheduleError("schedule_name_exists", "name")
 			state["task"].update(changes)
+			# In the order they were answered, for Back to undo them one by one.
+			state["answered"] = [done for done in state.get("answered") or [] if done != field] + [field]
 			ask_next(user_id, state)
 			return
 		task = core.schedule_manager.update(state["task_id"], **changes)
@@ -592,14 +711,43 @@ def answer(user_id, state, raw):
 		return
 	except OSError as e:
 		close(user_id, state)
-		core.send_message(message=get_text("error_adding_schedule", html.escape(str(e))))
+		refuse(get_text("error_adding_schedule", html.escape(str(e))))
 		return
 	close(user_id, state)
 	if task is None:
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 		return
 	core.send_message(message=get_text("schedule_updated_success", html.escape(task["name"])))
 	send_task(task)
+
+
+def go_back(user_id, state):
+	"""
+	One step back from a question: to the task when it is being edited, and
+	while making one to the question before, or to the menu from the first.
+	"""
+	if state["asking"] == "cron" and state.get("when"):
+		state["when"].pop()
+		ask(user_id, state)
+		return
+	if state.get("task_id") is not None:
+		task = task_of(state)
+		close(user_id, state)
+		if task:
+			send_task(task)
+		else:
+			send_menu()
+		return
+	answered = state.get("answered") or []
+	if not answered:
+		close(user_id, state)
+		send_menu()
+		return
+	last = answered.pop()
+	state["answered"] = answered
+	for field in ("container", "host") if last == "container" else (last,):
+		state["task"].pop(field, None)
+	ask_next(user_id, state)
 
 
 def confirm(user_id, state):
@@ -616,11 +764,11 @@ def confirm(user_id, state):
 			ask_next(user_id, state, e.key)
 		else:
 			close(user_id, state)
-			core.send_message(message=get_text(e.key))
+			refuse(get_text(e.key))
 		return
 	except OSError as e:
 		close(user_id, state)
-		core.send_message(message=get_text("error_adding_schedule", html.escape(str(e))))
+		refuse(get_text("error_adding_schedule", html.escape(str(e))))
 		return
 	close(user_id, state)
 	core.send_message(message=get_text("schedule_added_success", html.escape(added["name"])))
@@ -644,6 +792,8 @@ def handle_text(user_id, message):
 		if not state or state["asking"] not in TYPED:
 			return
 		core.delete_message(message.message_id, message.chat.id)
+		# What follows is sent, not painted on the question: see leave_message.
+		core.delete_message(state.pop("prompt", None), message.chat.id)
 		answer(user_id, state, message.text.strip())
 
 
@@ -662,7 +812,7 @@ def pressed_task(ctx):
 	task_id = int(ctx.scheduleId) if str(ctx.scheduleId).isdecimal() else None
 	task = core.schedule_manager.get(task_id)
 	if task is None:
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 	return task
 
 
@@ -673,14 +823,19 @@ def pressed_state(ctx):
 	Only a press on the message that asks it, by whoever it asks: a button of
 	an earlier question, or of someone else's, would otherwise answer the one
 	open now. One asked too long ago is over, and goes with the press.
+
+	Nor a second tap: a question answered with a button gives way to the next
+	on the same message, which it would answer without having been read.
 	"""
+	if ctx.repeated:
+		return None
 	state = load_state(ctx.userId)
 	if state is None or state.get("prompt") != ctx.messageId:
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 		return None
 	if core.answerable(state, ctx.chatId) is None:
 		close(ctx.userId, state)
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 		return None
 	return state
 
@@ -699,7 +854,7 @@ def cb_schedMenu(ctx):
 @callback(name="schedPick", params=("field",))
 def cb_schedPick(ctx):
 	if ctx.field not in PICK_TARGETS:
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 		return
 	send_pick_list(ctx.field)
 
@@ -724,7 +879,7 @@ def cb_schedField(ctx):
 	if not task:
 		return
 	if ctx.field not in editable_fields(task):
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 		return
 	start(ctx.userId, {"task_id": task["id"], "asking": ctx.field})
 
@@ -770,9 +925,21 @@ def cb_schedAnswer(ctx):
 	if state is None:
 		return
 	if state["asking"] in TYPED or state["asking"] == "confirm":
-		core.send_message(message=get_text("error_invalid_selection"))
+		refuse(get_text("error_invalid_selection"))
 		return
 	answer(ctx.userId, state, ctx.value)
+
+
+@callback(name="schedWhen", params=("value",), keeps_message=True)
+@one_at_a_time
+def cb_schedWhen(ctx):
+	state = pressed_state(ctx)
+	if state is None:
+		return
+	if state["asking"] != "cron":
+		refuse(get_text("error_invalid_selection"))
+		return
+	pick_when(ctx.userId, state, ctx.value)
 
 
 @callback(name="schedPage", params=("value",), keeps_message=True)
@@ -794,14 +961,19 @@ def cb_schedConfirm(ctx):
 		confirm(ctx.userId, state)
 
 
+@callback(name="schedBack", keeps_message=True)
+@one_at_a_time
+def cb_schedBack(ctx):
+	state = pressed_state(ctx)
+	if state is not None:
+		go_back(ctx.userId, state)
+
+
 @callback(name="schedCancel", keeps_message=True)
 @one_at_a_time
 def cb_schedCancel(ctx):
 	"""
-	Cancels creating or editing a task, closing its message.
-
-	Its own button rather than `cerrar`, which leaves the question open:
-	after a cancel, the admin's next loose message was taken as the answer.
+	Closes the question, and with it what was being made or edited.
 	"""
 	state = pressed_state(ctx)
 	if state is not None:
@@ -945,6 +1117,7 @@ class Scheduler:
 		saying so once: a container being recreated, or a machine rebooting,
 		used to cost the task for good.
 		"""
+		forget_failures()
 		outcome, reason, *args = self._attempt(task)
 		if outcome != "running":
 			record_run(task["id"], outcome, reason, *args)
@@ -1076,6 +1249,7 @@ class Scheduler:
 				record_run(task["id"], "failed", "schedule_reason_error")
 
 	def _run_prune(self, owner, task):
+		forget_failures()
 		prune_type, show_output = task["prune_type"], task["show_output"]
 		message, details, cleaned = getattr(owner, f"prune_{prune_type}")()
 		message = core.host_label(owner.host_id) + message
@@ -1093,9 +1267,7 @@ class Scheduler:
 		# The same as a /prune: the message, with what went in a file.
 		loading = core.send_message(message=get_text("loading_file"))
 		core.send_document(document=core.get_temporal_file(details, get_text(f"button_{prune_type}")),
-							reply_markup=core.create_simple_keyboard("button_close"), caption=message)
-		if loading:
-			core.delete_message(loading.message_id)
+							reply_markup=core.create_simple_keyboard("button_close"), caption=message, over=loading)
 
 	def _notify(self, message):
 		"""One of the scheduler's own notices, kept quiet while muted."""

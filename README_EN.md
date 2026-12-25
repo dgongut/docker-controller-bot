@@ -69,6 +69,9 @@ docker compose up -d
 
 Open Telegram, find your bot and send it `/start`. You will see the button-based main menu. That's it: `/list` shows your containers.
 
+> [!IMPORTANT]
+> Messages carry titles, lists, tables and their buttons inside, which Telegram added over the summer of 2026: use an up-to-date Telegram app. An older one will not show them properly.
+
 > [!WARNING]
 > Mapping a volume to `/app/config` is required: settings, schedules and the update cache live there. Without it you lose everything when the container is recreated.
 
@@ -133,11 +136,13 @@ volumes:
 - ✅ Execute commands inside of the container
 - ✅ List ports used by containers, check whether a specific port is free and generate random available ports
 - ✅ Show detailed information for a container or a whole Compose project
-- ✅ Schedule tasks with cron expressions: run, stop, restart, exec, prune and mute
+- ✅ Schedule tasks picking when with buttons, or with cron expressions: run, stop, restart, exec, prune and mute
 - ✅ Several Docker hosts from a single bot, over `ssh://`, `tcp://` or TLS: added from the chat itself, and with a single host everything looks exactly as it always did
 - ✅ Works out which container it is on its own: nothing to tell it, and it still knows not to stop or delete itself
 - ✅ Settings editable from the bot itself with `/settings`, without touching the docker-compose or restarting
 - ✅ Button-based main menu in `/start`, grouped into categories; typed commands keep working exactly as before
+- ✅ Messages with titles, lists, tables and details that unfold when tapped
+- ✅ Colored buttons inside the message: green for what is on, red for what is off and for what deletes, blue for what the bot suggests
 - ✅ Mute notifications temporarily, also from a script with `dcb-mute`
 - ✅ Multi-architecture image (amd64, arm64, armv7…) compatible with Raspberry Pi, NAS and standard servers
 - ✅ Multilanguage support (Spanish, English, Dutch, German, Russian, Galician, Italian, Catalan)
@@ -159,13 +164,13 @@ Most commands can be used in two ways: typing the command alone (`/run`) to let 
 | `/exec` | Run a command inside a container |
 | `/logs` `/logfile` | Logs in the chat or as a file |
 | `/checkupdate` | Check whether a container, or a whole Compose project, has an update available |
-| `/updateall` | Update every container, across every host at once |
-| `/changetag` | Change the image tag (rollback or jump to another version) |
+| `/updateall` | Update every container, across every host at once. With nothing pending it says when that was checked and lets you check right then |
+| `/changetag` | Change the image tag (rollback or jump to another version). The ones of the same variant as yours come first |
 | `/compose` | Extract the `docker-compose` of a container or a project |
-| `/info` | Show detailed information of a container or a project |
+| `/info` | Show detailed information of a container or a project, with buttons to start it, stop it, restart it and see its logs |
 | `/ports` | List used ports, check a specific one or generate a free one |
-| `/prune` | Clean up unused containers, images, networks, volumes or build cache |
-| `/mute <minutes>` | Mute notifications for a number of minutes |
+| `/prune` | Clean up unused containers, images, networks, anonymous volumes or build cache. It says what it will delete before you confirm |
+| `/mute <minutes>` | Mute notifications for a number of minutes. Without them, you pick how long with buttons |
 | `/schedule` | Menu to create, edit and delete scheduled tasks |
 | `/settings` | Bot settings: language, columns, update checking, notification channel and **Docker hosts** |
 | `/version` `/donate` `/donors` | Current version / donate / list of donors |
@@ -182,9 +187,10 @@ Commands like `/run`, `/stop`, `/restart`, `/delete`, `/info` or `/compose` will
 <details>
 <summary>⏰ Automate tasks with <code>/schedule</code></summary>
 
-From `/schedule` you can create tasks that run on a cron schedule.
+From `/schedule` you can create tasks that run on their own.
 
 - Supported actions: `run`, `stop`, `restart`, `exec`, `prune` and `mute`.
+- When is picked with buttons: every hour, day, week or month, or when the bot starts. You can also type a time (`8:30`).
 - Accepts standard cron expressions (`0 */4 * * *`) and shortcuts: `@yearly`, `@monthly`, `@weekly`, `@daily`, `@hourly` and `@reboot`.
 - With several hosts the bot asks which one the task runs on, and the host shows up in the summary and in the listing. `mute` is the exception: it silences the bot's own notifications, so it belongs to no machine.
 - Schedules are persisted under `/app/config` (don't forget to map that volume).
@@ -235,7 +241,7 @@ Everything else is configured from the bot itself and stored in `settings.json`,
 |When to check| Every so many hours (decimals are accepted, default is 4) or at fixed times, one or the other. Fixed times can be up to 12, as a time (`04:00`) or as a cron (`0 4 * * 1-5`), and the bot does not check on start or when checks are switched back on, only at those times |
 |Stopped containers| Whether stopped containers are checked for updates too. Enabled by default |
 |Per container| Which containers update on their own and which aren't checked. Also from each one's `/info`. None by default: it tells you about all of them |
-|Notification channel| Channel where container status changes are exclusively published (start, stop, creation and automatic updates). Management still happens in the private chat with the bot or in TELEGRAM_GROUP. The bot verifies it can post there before saving it |
+|Notification channel| Channel where container status changes are exclusively published (start, stop, creation and automatic updates). Management still happens in the private chat with the bot or in TELEGRAM_GROUP. To choose it, just forward the bot a message from the channel, or type its chatId. The bot verifies it can post there before saving it |
 |Docker hosts| The machines the bot manages. Added, tested, renamed, moved to another URL and removed from here. See the remote hosts dropdown |
 |Anonymous statistics| Once a day it sends anonymous usage figures. Enabled by default. See [Anonymous statistics](#-anonymous-statistics) |
 
@@ -350,7 +356,7 @@ The name is optional; leave it out and the bot takes it from the URL. It tests t
 | `❌ I don't know how to connect to...` | The URL does not start with `ssh://`, `tcp://` or `unix://` |
 | `❌ is already registered` | That machine is already added; adding it twice would show its containers duplicated |
 
-After that, pressing the host on that same screen lets you **🔄 Test again**, **✏️ Rename**, **🔗 Change URL**, **⏸️ Pause host** or **🗑️ Remove host**. The 🟢, 🔴 and ⏸️ in the list tell you at a glance which one answers and which one is paused.
+After that, pressing the host on that same screen lets you **🔄 Test again**, **✏️ Rename**, **🔗 Change URL**, **⏸️ Pause host** or **🗑️ Remove host**. The color of the button tells you at a glance which one answers (green) and which one does not (red), and the ⏸️ which one is paused.
 
 **🔗 Change URL** is for when the machine gets a new IP or you want to move from `tcp://` to `ssh://`. The host keeps its per-container settings and its schedules, which removing it and adding it again does not. The new URL is tested before it is saved, as when adding a host. If it reaches the same Docker, it is changed right away. If it reaches another Docker, or that cannot be checked because the current URL no longer answers, the bot asks first, since what is kept would apply to the containers on that machine with the same names. If it is another Docker, its update cache is emptied, since it was about another machine.
 
@@ -487,7 +493,7 @@ By default, when there is a new version the bot tells you. For each container yo
 
 You choose it from the bot, in two ways, and in both each tap moves it on to the next (tell me → update on its own → don't check):
 
-- In a container's `/info`, with the **🤖 - New version** button.
+- In a container's `/info`, with the **🤖 New version** button.
 - For many at once, in `/settings` → Updates → **📦 Per container**, in the list of containers: 🔔 tells you · 🔄 updates on its own · 🚫 not checked.
 
 It is kept in `settings.json` by host and container name, so it survives the container being recreated or updated. If you delete it with `/delete`, or by deleting its project, its setting goes with it. If it disappears any other way (`/prune` included), the setting is forgotten once it has been missing for 30 days from a host that answers, and the bot tells you. While a host isn't answering or is paused, its settings are left alone; removing a host takes them with it.
@@ -506,7 +512,11 @@ By default the bot tells you everything that happens to a container: when it sta
 - **⚠️ Problems only:** leaves out starts, stops that were asked for (a `docker stop`, the bot, a task, a backup script) and processes that finish fine, and still tells you about what goes wrong: a crash with a code other than 0, running out of memory, a failing healthcheck and its recovery, and restart loops.
 - **🔕 None:** nothing about that container.
 
-It is chosen in a container's `/info`, with the **🤖 - Notifications** button, or for many at once in `/settings` → **🔔 Notifications per container**. It is kept like the update setting, and can also go in the compose with the `DCB-Notifications=problems` or `DCB-Notifications=none` label, which wins over what is chosen in the bot.
+It is chosen in a container's `/info`, with the **🤖 Notifications** button, or for many at once in `/settings` → **🔔 Notifications per container**. It is kept like the update setting, and can also go in the compose with the `DCB-Notifications=problems` or `DCB-Notifications=none` label, which wins over what is chosen in the bot.
+
+Of these notifications, only problems and recovering from one make a sound. Normal starts and stops arrive silently, and so do the answers to what you ask for, unless something fails.
+
+The notification of a problem has buttons to see the logs and to start, restart or stop the container, depending on what happened. It has none when notifications go to a channel, because the bot takes no orders there.
 
 What you ask for from the bot (start, stop, restart) is still confirmed. And it costs nothing: the bot decides with the label that already comes in every Docker event and the settings it keeps in memory, without asking Docker anything else.
 
@@ -633,7 +643,7 @@ If two machines have a container with the same name and you type `/logs nginx`, 
 </details>
 
 <details>
-<summary>🔌 A host shows up 🔴 red, what do I do?</summary>
+<summary>🔌 A host shows up red, what do I do?</summary>
 
 Go into `/settings` → **🖥️ Docker hosts** and press it: the host screen tells you the exact reason it failed, and gives you a **🔄 Test again** to retry without leaving the screen.
 
@@ -757,6 +767,20 @@ Under the hood the bot spawns an auxiliary container (`UPDATER-Docker-Controler-
 If you choose **🔄 Update on its own** in its `/info` (or add the `DCB-Auto-Update` label to its `docker-compose.yml`), it will update itself as soon as a new version is detected.
 </details>
 
+<details>
+<summary>🔏 How do I know the Docker Hub image is this code?</summary>
+
+The image is not built on anyone's computer: GitHub Actions builds it when the tag of each version is published, from the code of that tag and only if the tests pass. The log of every build is public, in [Actions](https://github.com/dgongut/docker-controller-bot/actions/workflows/docker-image.yml).
+
+Each image also carries a signed attestation saying which workflow, of which repository, built it from which commit. You can check it with the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify oci://docker.io/dgongut/docker-controller-bot:latest --owner dgongut
+```
+
+This is how versions are published from 5.8.0 on; the earlier ones were pushed by hand and carry no attestation.
+</details>
+
 ---
 
 <details>
@@ -789,6 +813,7 @@ docker-controller-bot/
     │   ├── commands.py                # one `cmd_*` per command
     │   ├── callbacks.py               # one `cb_*` per button
     │   ├── callback_registry.py       # the `@callback` decorator and the parsing
+    │   ├── buttons.py                 # the buttons, the titles and the tables inside the message
     │   ├── host_registry.py           # the Docker hosts and their client cache
     │   ├── store.py                   # settings.json, state and caches
     │   ├── migration.py               # start-up migrations (4.x -> 5.0)
