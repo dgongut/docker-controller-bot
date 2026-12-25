@@ -69,6 +69,9 @@ class Phone:
 		dcb._shown.clear()
 		dcb._left_messages.clear()
 		dcb.action_lines._lines.clear()
+		# A restart of a stand-in, in another test, whose events never come:
+		# for half a minute the next start or stop was taken for one of them.
+		dcb.own_restarts._restarts.clear()
 		for message_id in range(self.next_id, self.next_id + 50):
 			dcb.clear_start_origin(ADMIN, message_id)
 		self._reading, dcb.READING_SECONDS = dcb.READING_SECONDS, 0
