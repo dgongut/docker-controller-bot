@@ -33,18 +33,18 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 from telebot.types import InlineKeyboardButton
 from telebot.types import InlineKeyboardMarkup
-from compose_generator import ComposeGenerator
+from compose_generator import DEFAULT_CPU_PERIOD, ComposeGenerator
 from formatting import (
-	EVENT_LOG_LINES, bullets, by_host, render_container_info, comparison_body, container_line, day_and_time, describe_exit_code, folded, footer, human_bytes, human_duration, log_excerpt, release_notes_url, table, telegram_head, telegram_tail, time_ago, title,
+	EVENT_LOG_LINES, bullets, by_host, render_container_info, comparison_body, container_line, day_and_time, describe_exit_code, folded, footer, human_bytes, human_duration, log_excerpt, plain_log, release_notes_url, table, telegram_head, telegram_tail, time_ago, title,
 )
-from docker_update import container_platform, extract_container_config, image_repository, image_version, perform_update, pull_checked, stop_container, stop_grace, updates_in_progress
+from docker_update import container_platform, extract_container_config, image_repository, image_version, name_shared_namespaces, perform_update, pull_checked, remove_container, stop_container, stop_grace, updates_in_progress
 from docker_compose_manager import (
     ComposeDetector,
     ComposeProjectManager
 )
 from schedule_manager import ScheduleManager, is_valid_cron
 from own_container import candidates as own_container_ids
-from port_manager import PortManager
+from port_manager import PortManager, published_ports
 import callback_registry
 import container_listing
 import host_registry
@@ -52,7 +52,7 @@ from i18n import get_text, language
 from logger import debug, error, forget_failures, recent_failures, warning
 from message_queue import MessageQueue
 
-VERSION = "5.8.0"
+VERSION = "5.8.1"
 
 _unmute_timer = None
 _mute_lock = threading.Lock()  # Lock for thread-safe mute timer operations
@@ -159,6 +159,11 @@ def clear_reply_context():
 	_reply_context.pressed = None
 	_reply_context.not_found = None
 
+def reply_target():
+	"""Where the update being handled came from, as (chat, topic), or None outside of a handler: for whoever answers it from another thread."""
+	chat_id = getattr(_reply_context, "chat_id", None)
+	return (chat_id, getattr(_reply_context, "thread_id", None)) if chat_id is not None else None
+
 def get_reply_chat_id():
 	"""Chat the bot must answer in, or TELEGRAM_GROUP outside of a handler"""
 	chat_id = getattr(_reply_context, "chat_id", None)
@@ -237,6 +242,11 @@ def answerable(state, chat_id):
 	if str(state.get("asked_in")) != str(chat_id):
 		return None
 	return state
+
+def last_asked(*states):
+	"""The same states, with only the one asked last: the others become None."""
+	last = max((state for state in states if state), key=lambda state: state["asked_at"], default=None)
+	return [state if state is last else None for state in states]
 
 def with_reply_context(handler):
 	"""Binds the reply context for the whole lifetime of a Telegram handler"""
@@ -682,7 +692,13 @@ class DockerManager:
 				replace_message(action_lines.take(self.host_id, container_name),
 								f'{host_label(self.host_id)}{get_text("already_stopped", container_name)}')
 				return None
+			between_attempts = container.status == "restarting"
 			stop_container(container)
+			if between_attempts:
+				# Docker sends no event of this one: it was not running.
+				event_monitors.forget_loop(self.host_id, container_name)
+				tell_in_place(self.host_id, container_name, container.labels, "stopped_container", asked=not from_schedule)
+				return None
 			# Send confirmation only for manual commands when the event monitor
 			# will not: muted, or a container whose notifications leave this out
 			if from_schedule is False and (is_muted() or notification_level(self.host_id, container_name, container.labels)[0]):
@@ -740,7 +756,7 @@ class DockerManager:
 			# daemon sent the whole history, gigabytes of it under json-file,
 			# which never rotates unless told to. And whatever bytes it holds: a
 			# single one that was not UTF-8 failed every /logs of that container.
-			logs = container.logs(tail=LOGS_TAIL_LINES).decode("utf-8", errors="replace")
+			logs = plain_log(container.logs(tail=LOGS_TAIL_LINES).decode("utf-8", errors="replace"))
 			# Escaped because the message is parsed as HTML and this is whatever
 			# the process inside the container decided to print: a single "<"
 			# in its output would have Telegram reject the whole message, and
@@ -832,8 +848,7 @@ class DockerManager:
 
 			# Each service with its state and image, and what it depends on
 			services, dependencies = [], []
-			for service_name in sort_project_services(project_info):
-				container = project_info.services[service_name]
+			for service_name, container in project_containers_in_order(project_info):
 				# Shortened when it is too long
 				image = container.attrs.get('Config', {}).get('Image', 'N/A')
 				image = image if len(image) <= 30 else image[:27] + "..."
@@ -842,7 +857,10 @@ class DockerManager:
 				# Only their names: the label also carries under what condition
 				depends_on = self.compose_manager.get_service_dependencies(container)
 				if depends_on:
-					dependencies.append(f"{html.escape(service_name)} → {html.escape(', '.join(depends_on))}")
+					# Once for a service, however many replicas it has.
+					depends = f"{html.escape(ComposeDetector.get_service_name(container) or service_name)} → {html.escape(', '.join(depends_on))}"
+					if depends not in dependencies:
+						dependencies.append(depends)
 			parts += [title(f'📋 {get_text("project_services_list")}', 3), bullets(services),
 						title(f'🔗 {get_text("project_dependencies")}', 3),
 						bullets(dependencies) if dependencies else get_text("project_no_dependencies")]
@@ -908,6 +926,8 @@ class DockerManager:
 				# there. Reaching this from another host's menu is possible,
 				# because the bot appears in its own listing.
 				local = host_registry.client(host_registry.local_host_id())
+				if self_update_running(local):
+					return get_text("error_update_running", container_name)
 				if not tag:
 					container_environment = {'CONTAINER_NAME': container_name}
 				else:
@@ -924,6 +944,7 @@ class DockerManager:
 					network_mode="bridge",
 					detach=True
 				)
+				threading.Thread(target=wait_for_updater, args=(new_container,), name="self-update", daemon=True).start()
 				return get_text("self_update_message")
 			else:
 				# Regular container update. Looked up through the working
@@ -1005,15 +1026,15 @@ class DockerManager:
 		/checkupdate on one container: asks the registry now and answers with
 		the update and its button, or that it is up to date.
 
-		A check that fails forgets what was known and says the image could not
-		be pulled, whatever it failed on: a pull the daemon cut halfway used
-		to take the "downloading" line away and answer nothing.
+		A check that fails says the image could not be pulled, whatever it
+		failed on: a pull the daemon cut halfway used to take the
+		"downloading" line away and answer nothing. And it leaves what was
+		known as it was, as the periodic one does: forgotten, an update already
+		announced was announced again by the next check that worked.
 		"""
 		loading_msg = None
 		container = None
 		image_with_tag = ''
-		has_update = None
-		versions = None
 		try:
 			container = self.client.containers.get(container_id)
 			image_with_tag = container.attrs.get('Config', {}).get('Image', '')
@@ -1025,6 +1046,7 @@ class DockerManager:
 			finally:
 				if loading_msg:
 					leave_message(loading_msg.message_id)
+			save_container_update_status(image_with_tag, container.name, has_update, self.host_id, versions)
 
 			if has_update:
 				markup = InlineKeyboardMarkup(row_width = 1)
@@ -1040,23 +1062,15 @@ class DockerManager:
 		except Exception as e:
 			error(f"Could not check update for {getattr(container, 'name', container_id)} "
 				  f"({image_with_tag or '?'}) on {self.alias}: [{e}]")
-			has_update = None
 			if image_with_tag:
 				send_message(message=f'{host_label(self.host_id)}{get_text("error_pulling_image", image_with_tag)}')
-
-		if image_with_tag and container is not None and getattr(container, 'name', None):
-			save_container_update_status(image_with_tag, container.name, has_update, self.host_id, versions)
 
 	def delete(self, container_id, container_name):
 		try:
 			if is_own_container(self.host_id, container_id, container_name):
 				return get_text("error_can_not_do_that")
 			container = self.client.containers.get(container_id)
-			container_is_running = container.status in ['running', 'restarting', 'paused', 'created']
-			if container_is_running:
-				debug(f"Container {container_name} is running. It will be stopped.")
-				stop_container(container)
-			container.remove()
+			remove_container(container)
 			forget_container(self.host_id, container.name)
 			return get_text("deleted_container", container_name)
 		except Exception as e:
@@ -1102,16 +1116,24 @@ class DockerManager:
 
 	def _unused_networks(self, api):
 		# Not only what the "dangling" filter lists: Docker 28 lists there
-		# networks that have containers, and its prune leaves alone.
+		# networks that have containers, and its prune leaves alone. As it does,
+		# in all of them, the ones that are only a configuration for others.
 		used = {name for entry in api.containers(all=True) if entry["State"] in ("running", "paused", "restarting")
 				for name in ((entry.get("NetworkSettings") or {}).get("Networks") or {})}
-		unused = sorted(network["Name"] for network in api.networks(filters={"dangling": True}) if network["Name"] not in used)
+		unused = sorted(network["Name"] for network in api.networks(filters={"dangling": True})
+						if network["Name"] not in used and not network.get("ConfigOnly"))
 		return Unused([html.escape(name) for name in unused], len(unused))
 
+	def prunes_named_volumes(self):
+		"""Whether this Docker's prune takes the volumes with a name too: until 23 it did."""
+		return docker.utils.version_lt(self.client.api._version, "1.42")
+
 	def _unused_volumes(self, api):
-		unused = (api.volumes(filters={"dangling": True}) or {}).get("Volumes") or []
-		if docker.utils.version_gte(api._version, "1.42"):
-			# Since then only the ones nobody gave a name to.
+		# Its prune leaves alone the ones with options —an NFS or CIFS share— and
+		# those of any driver but its own.
+		unused = [volume for volume in (api.volumes(filters={"dangling": True}) or {}).get("Volumes") or []
+				if volume.get("Driver") == "local" and not volume.get("Options")]
+		if not self.prunes_named_volumes():
 			unused = [volume for volume in unused if "com.docker.volume.anonymous" in (volume.get("Labels") or {})]
 			return Unused([], len(unused))
 		return Unused([html.escape(volume["Name"]) for volume in unused], len(unused))
@@ -1539,16 +1561,20 @@ def release_container_events(host_id, names):
 
 
 def container_events_held(host_id, name):
-	"""Whether an event for this container is part of an update batch."""
+	"""
+	Whether an event for this container is part of an update batch: "updating"
+	while it is being recreated, "settling" for a while after, when the last
+	of those events may still arrive, and None otherwise.
+	"""
 	with _held_events_lock:
 		key = (host_id, name)
 		if key not in _held_events:
-			return False
+			return None
 		expiry = _held_events[key]
 		if expiry is not None and expiry <= time.time():
 			del _held_events[key]
-			return False
-		return True
+			return None
+		return "updating" if expiry is None else "settling"
 
 
 class RestartLoopTracker:
@@ -1578,18 +1604,28 @@ class RestartLoopTracker:
 	# How long after a kill a stop counts as asked for. Docker sends "kill"
 	# when something stops or restarts a container on purpose —`docker stop`,
 	# a restart from the bot, a scheduled one— and never when it falls over by
-	# itself, which is the only kind of stop a restart loop is made of.
-	KILL_SECONDS = 60
+	# itself, which is the only kind of stop a restart loop is made of. As long
+	# as a stop can take: a database given two minutes to close was reported as
+	# failed, by the very stop it had been asked for.
+	KILL_SECONDS = 600
+	# Signals that tell a process something more often than they end it: to
+	# read its configuration again, to reopen its logs. Some images stop with
+	# the second ones, so those count for a moment.
+	TELLING_SIGNALS = ("1", "SIGHUP", "HUP")
+	MAYBE_TELLING_SIGNALS = ("10", "12", "28", "SIGUSR1", "SIGUSR2", "SIGWINCH")
+	MAYBE_TOLD_SECONDS = 60
 
-	def __init__(self, notify, clock=time.time, schedule=None):
+	def __init__(self, notify, clock=time.time, schedule=None, restarts_itself=None):
 		# notify(key, name) announces one of the tracker's own messages.
 		self._notify = notify
+		# restarts_itself(name) is whether Docker is who brings it back up.
+		self._restarts_itself = restarts_itself or (lambda name: True)
 		self._clock = clock
 		self._schedule = schedule or self._start_timer
 		self._lock = threading.Lock()
 		self._stops = {}    # name -> recent stop times, oldest first
 		self._looping = {}  # name -> the timer waiting on it
-		self._killed = {}   # name -> when it was last killed on purpose
+		self._killed = {}   # name -> until when a stop counts as asked for
 
 	@staticmethod
 	def _start_timer(delay, fn):
@@ -1598,42 +1634,73 @@ class RestartLoopTracker:
 		timer.start()
 		return timer
 
-	def should_announce(self, action, name):
+	def should_announce(self, action, name, signal=None, at=None):
 		"""
 		Whether a start or stop event is announced as usual.
 
 		False for the ones a restart loop is standing in for, including the
 		stop that reveals the loop: that one is announced as the loop itself.
+		`signal` is the one of a kill, and `at` when it happened, if not now.
 		"""
 		with self._lock:
-			now = self._clock()
+			now = self._clock() if at is None else at
 			if action == "kill":
-				self._killed[name] = now
+				if str(signal) not in self.TELLING_SIGNALS:
+					self._killed[name] = now + (self.MAYBE_TOLD_SECONDS if str(signal) in self.MAYBE_TELLING_SIGNALS else self.KILL_SECONDS)
 				return True
 			if action == "die":
-				if name in self._looping:
-					self._wait(name, self.GONE_SECONDS, self._gone)
-					return False
 				killed = self._killed.pop(name, None)
-				if killed is not None and now - killed <= self.KILL_SECONDS:
+				if killed is not None and now <= killed:
 					# Stopped or restarted on purpose. Three manual restarts in
 					# five minutes, or a task restarting it every minute, were
 					# reported as a loop and silenced its notices from then on.
+					# Of one in a loop, it is the end of it.
+					self._drop(name)
 					return True
+				if name in self._looping:
+					self._wait(name, self.GONE_SECONDS, self._gone)
+					return False
 				self._forget_quiet(now)
 				stops = [t for t in self._stops.get(name, []) if t > now - self.WINDOW_SECONDS]
 				stops.append(now)
 				self._stops[name] = stops
 				if len(stops) < self.THRESHOLD:
 					return True
-				self._wait(name, self.GONE_SECONDS, self._gone)
 			elif action == "start" and name in self._looping:
 				self._wait(name, self.STABLE_SECONDS, self._stable)
 				return False
 			else:
 				return True
+		# Asked without the lock: it is a request to the daemon.
+		itself = self._restarts_itself(name)
+		with self._lock:
+			if not itself:
+				# A job that cron, or a task, starts every minute: it ends each
+				# time, and each is news. Counted from scratch, not to ask at
+				# every one.
+				self._stops.pop(name, None)
+				return True
+			self._wait(name, self.GONE_SECONDS, self._gone)
 		self._notify("restart_loop", name)
 		return False
+
+	def forget(self, name):
+		"""
+		Starts over with a container: it was updated or removed, it is no longer
+		listened to, or whoever stopped it says so. What a loop was waiting on
+		came two minutes later as "it has stopped", with it running.
+		"""
+		if name in self._looping or name in self._stops or name in self._killed:
+			with self._lock:
+				self._killed.pop(name, None)
+				self._drop(name)
+
+	def _drop(self, name):
+		"""Forgets its stops and its loop. Called with the lock held."""
+		waiting = self._looping.pop(name, None)
+		if waiting is not None:
+			waiting.cancel()
+		self._stops.pop(name, None)
 
 	def stopped_on_purpose(self, name):
 		"""
@@ -1643,7 +1710,7 @@ class RestartLoopTracker:
 		"""
 		with self._lock:
 			killed = self._killed.get(name)
-			return killed is not None and self._clock() - killed <= self.KILL_SECONDS
+			return killed is not None and self._clock() <= killed
 
 	def _forget_quiet(self, now):
 		"""
@@ -1655,7 +1722,7 @@ class RestartLoopTracker:
 		for name in [n for n, stops in self._stops.items()
 						if not stops or stops[-1] <= now - self.WINDOW_SECONDS]:
 			del self._stops[name]
-		for name in [n for n, when in self._killed.items() if when <= now - self.KILL_SECONDS]:
+		for name in [n for n, until in self._killed.items() if until < now]:
 			del self._killed[name]
 
 	def _wait(self, name, delay, then):
@@ -1761,6 +1828,11 @@ class ActionLines:
 					self._remove(host_id, name, sent)
 					return sent
 		return None
+
+	def waiting(self, host_id, name):
+		"""Whether someone is waiting to be told how what they asked for a container went."""
+		with self._lock:
+			return (host_id, name) in self._lines
 
 	def withdraw(self, host_id, name, sent):
 		"""Takes this very line back. False when its notification is already on it."""
@@ -1903,6 +1975,10 @@ def told_as_one_restart(host_id, name, labels, asked=False):
 	tell_restart(restart, host_id, name, labels, went_well=True, asked=asked)
 
 
+# How long after a container starts Docker may take to note that it did. A few
+# milliseconds; more on a busy machine.
+START_NOTED_LATE_SECONDS = 0.5
+
 class DockerEventMonitor:
 	"""
 	Watches one host's event stream and reports containers starting and
@@ -1937,9 +2013,16 @@ class DockerEventMonitor:
 		# The newest event the previous connection reported: what a replay
 		# up to it would repeat.
 		self._replay_until = None
+		# When its stream was first open, for a reconnection with no event to
+		# go by: on a quiet host, what happened meanwhile was never told.
+		self._listening_since = None
+		# While what is replayed arrives, when the stream was opened again.
+		self._replaying_before = None
 		self.thread = None
 		self.restart_loops = RestartLoopTracker(
-			lambda key, name: self._announce(get_text(key, name), **self._offer(self._ids.get(name), name, "stop") if key == "restart_loop" else {}))
+			lambda key, name: self._announce(get_text(key, name), about="loop", name=name,
+											**self._offer(self._ids.get(name), name, "stop") if key == "restart_loop" else {}),
+			restarts_itself=self._restarts_itself)
 		# The id of each container seen starting or stopping, for the notices
 		# that only know its name.
 		self._ids = {}
@@ -1952,7 +2035,7 @@ class DockerEventMonitor:
 		self._oom = {}
 		# Stops that read as a kill nobody asked for, held in case the "oom"
 		# that explains them comes just after: name -> (the timer that sends
-		# them anyway, their message, its detail).
+		# them anyway, their message, the rest of what _announce takes).
 		self._held_deaths = {}
 		self._held_lock = threading.Lock()
 		self._schedule = RestartLoopTracker._start_timer
@@ -2023,11 +2106,11 @@ class DockerEventMonitor:
 			# came after the last event of the old one announced its last ten
 			# minutes as news: it starts from now instead.
 			self._url = url
-			self._last_event_ns = None
+			self._last_event_ns = self._listening_since = None
 		client = host_registry.client(self.host_id)
-		since = None
-		if self._last_event_ns is not None:
-			since = max(self._last_event_ns // 1_000_000_000, int(time.time()) - self.MAX_REPLAY_SECONDS)
+		since = self._last_event_ns // 1_000_000_000 if self._last_event_ns is not None else self._listening_since
+		if since is not None:
+			since = max(since, int(time.time()) - self.MAX_REPLAY_SECONDS)
 		# Only what _handle_event reads: the daemon drops the rest before it is
 		# sent, instead of the bot receiving and decoding it to throw it away.
 		filters = {"type": ["container"], "event": list(MONITORED_EVENTS)}
@@ -2039,6 +2122,8 @@ class DockerEventMonitor:
 		# in time order —a compose project starting its services in parallel
 		# is enough— nor does a clock that NTP sets back.
 		self._replay_until = self._last_event_ns
+		self._replaying_before = time.time() if since else None
+		self._listening_since = self._listening_since or int(time.time())
 		_keep_alive(stream)
 		with self._stream_lock:
 			if self._stop.is_set():
@@ -2063,6 +2148,11 @@ class DockerEventMonitor:
 				# Replayed after a reconnection, and already reported.
 				return
 			self._last_event_ns = max(self._last_event_ns or 0, stamp)
+		# When it happened, for what comes replayed: said as if it were now,
+		# three failures of the last ten minutes were also a restart loop.
+		at = stamp / 1_000_000_000 if stamp else None
+		if at is None or self._replaying_before is None or at >= self._replaying_before:
+			at = self._replaying_before = None
 
 		# Only process container events
 		event_type = event.get('Type', '')
@@ -2090,12 +2180,14 @@ class DockerEventMonitor:
 		# for an oom still see every event, and drops what is not one below.
 		level, _label = notification_level(self.host_id, container_name, attributes)
 		if level == "none":
+			# Nor what was being waited for since before it was silenced.
+			self.restart_loops.forget(container_name)
 			return
 
 		if action == "kill":
 			# Never announced, but it is what tells a stop that was asked for
 			# from one that was not.
-			self.restart_loops.should_announce(action, container_name)
+			self.restart_loops.should_announce(action, container_name, signal=attributes.get("signal"), at=at)
 			return
 		if action == "oom":
 			if not self._release_death(container_name, oom=True):
@@ -2107,6 +2199,19 @@ class DockerEventMonitor:
 			self._ids.pop(container_name, None)
 			self._unhealthy.discard(container_name)
 			self._oom.pop(container_name, None)
+			self.restart_loops.forget(container_name)
+			for about in ("loop", "health"):
+				forget_kept((self.host_id, about, container_name))
+			return
+
+		held = container_events_held(self.host_id, container_name)
+		if held == "updating":
+			debug(f"{action} of {container_name} omitted because an update batch will summarise it")
+			if action in ("start", "die"):
+				self.restart_loops.forget(container_name)
+			elif action.startswith("health_status"):
+				# It is another container from here on.
+				self._unhealthy.discard(container_name)
 			return
 
 		message = None
@@ -2130,12 +2235,15 @@ class DockerEventMonitor:
 		if not message:
 			return
 
-		if container_events_held(self.host_id, container_name):
+		if held and not problem and not action_lines.waiting(self.host_id, container_name):
+			# The last of the update's own events. Not a failure, nor what
+			# someone has asked for since: half a minute of those was lost.
 			debug(f"Message [{message}] omitted because an update batch will summarise it")
+			self.restart_loops.forget(container_name)
 			return
 
 		own_restart = action in ("start", "die") and own_restarts.covers(self.host_id, container_name, action)
-		if action in ("start", "die") and not self.restart_loops.should_announce(action, container_name):
+		if action in ("start", "die") and not self.restart_loops.should_announce(action, container_name, at=at):
 			debug(f"Message [{message}] omitted because {container_name} is in a restart loop")
 			return
 
@@ -2149,8 +2257,13 @@ class DockerEventMonitor:
 		if own_restart:
 			# Told by whoever is restarting it, as one thing.
 			return
+		notice = {"detail": detail, "at": at}
+		if problem and (action == "die" or status == "unhealthy"):
+			notice.update(self._offer(container_id, container_name, "run" if action == "die" else "restart"))
+		if status is not None:
+			notice.update(about="health", name=container_name)
 		if may_be_oom:
-			self._hold_death(container_name, message, detail, self._offer(container_id, container_name, "run"))
+			self._hold_death(container_name, message, notice)
 			return
 
 		# Muted, it is not announced: the line is for the action to answer on.
@@ -2158,14 +2271,7 @@ class DockerEventMonitor:
 		over = (action_lines.take(self.host_id, container_name, notice_place())
 				if action in ("start", "die") and not problem and not is_muted() and not self._stop.is_set() else None)
 		with sounding(problem):
-			if over:
-				self._announce(message, detail, over)
-			elif problem and (action == "die" or status == "unhealthy"):
-				self._announce(message, detail, **self._offer(container_id, container_name, "run" if action == "die" else "restart"))
-			elif detail:
-				self._announce(message, detail)
-			else:
-				self._announce(message)
+			self._announce(message, over=over, **notice)
 
 	# How long after an "oom" event the stop that follows is put down to it.
 	OOM_SECONDS = 30
@@ -2215,7 +2321,7 @@ class DockerEventMonitor:
 										style=buttons.GREEN if action == "run" else None))
 		return {"offer": (ref, name, markup)}
 
-	def _hold_death(self, name, message, detail, offer):
+	def _hold_death(self, name, message, notice):
 		"""
 		Holds the stop of a container killed for no reason given yet, for
 		OOM_WAIT_SECONDS: an "oom" in that time sends it as running out of
@@ -2230,11 +2336,11 @@ class DockerEventMonitor:
 				if self._held_deaths.get(name, (None,))[0] is not timer:
 					return
 				del self._held_deaths[name]
-			self._announce(message, detail, **offer)
+			self._announce(message, **notice)
 
 		with self._held_lock:
 			timer = self._schedule(self.OOM_WAIT_SECONDS, fire)
-			self._held_deaths[name] = (timer, message, detail, offer)
+			self._held_deaths[name] = (timer, message, notice)
 
 	def _release_death(self, name, oom=False):
 		"""
@@ -2246,12 +2352,12 @@ class DockerEventMonitor:
 			held = self._held_deaths.pop(name, None)
 		if held is None:
 			return False
-		timer, message, detail, offer = held
+		timer, message, notice = held
 		timer.cancel()
 		if oom:
-			self._announce(get_text("container_oom", name), **offer)
-		else:
-			self._announce(message, detail, **offer)
+			# What it last wrote says nothing of this one.
+			message, notice = get_text("container_oom", name), {**notice, "detail": None}
+		self._announce(message, **notice)
 		return True
 
 	def _health_message(self, name, status, container_id):
@@ -2272,6 +2378,14 @@ class DockerEventMonitor:
 			return get_text("container_healthy_again", name), None
 		return None, None
 
+	def _restarts_itself(self, name):
+		"""Whether Docker brings this container back when it stops. Taken for granted when it cannot be told."""
+		container = self._inspect(self._ids.get(name)) if self._ids.get(name) else None
+		if container is None:
+			return True
+		policy = (container.attrs.get("HostConfig") or {}).get("RestartPolicy") or {}
+		return policy.get("Name") not in ("", "no")
+
 	def _inspect(self, container_id):
 		try:
 			return host_registry.client(self.host_id).containers.get(container_id)
@@ -2286,11 +2400,13 @@ class DockerEventMonitor:
 			return None
 		# Of the run that has just ended, and not of the ones before it, which
 		# read as part of the same failure. Unless it is up again already: what
-		# it says of its start is then of the next one.
+		# it says of its start is then of the next one. From a little before
+		# that start: up to Docker 26 it is noted once the process is already
+		# running, and what one that fails at once writes came out as older.
 		state = (container.attrs or {}).get("State") or {}
 		started = None if state.get("Running") or state.get("Restarting") else _parse_docker_time(state.get("StartedAt"))
 		try:
-			raw = container.logs(tail=EVENT_LOG_LINES, stdout=True, stderr=True, **({"since": started.timestamp()} if started else {}))
+			raw = container.logs(tail=EVENT_LOG_LINES, stdout=True, stderr=True, **({"since": started.timestamp() - START_NOTED_LATE_SECONDS} if started else {}))
 		except Exception as e:
 			debug(f"Event monitor ({self.alias}): could not read the logs of {container_id}: {e}")
 			return None
@@ -2307,7 +2423,7 @@ class DockerEventMonitor:
 		excerpt = log_excerpt(output) if output else None
 		return folded(get_text("container_last_check"), excerpt) if excerpt else None
 
-	def _problem(self, message):
+	def _problem(self, message, at=None):
 		"""
 		The notice of something wrong, or no longer: under its title and on one
 		line, the host, what the text says there —the exit code— and how long
@@ -2316,15 +2432,18 @@ class DockerEventMonitor:
 		head, _, rest = message.partition("\n")
 		fact, _, said = rest.partition("\n")
 		facts = " · ".join(filter(None, (host_line(self.host_id), fact,
-										time_ago(time.time(), datetime.now().strftime("%H:%M")))))
+										time_ago(at or time.time(), datetime.fromtimestamp(at or time.time()).strftime("%H:%M")))))
 		return "\n".join(filter(None, (head, facts[0].upper() + facts[1:], said)))
 
-	def _announce(self, message, detail=None, over=None, offer=None):
+	def _announce(self, message, detail=None, over=None, offer=None, at=None, about=None, name=None):
 		"""
 		Sends one of this host's container notifications. False when it failed.
 
 		`over` is the "stopping…" line of whoever asked for what this tells:
-		it becomes the notification. `offer` is what _offer gives for it.
+		it becomes the notification. `offer` is what _offer gives for it, and
+		`at` when it happened, when it was not now. `about`, with the `name` of
+		the container, is what it says something of that goes on —its health, a
+		restart loop— and is said once: muted, it waits for the mute to end.
 
 		Every key that reaches here is a single statement, so the host goes at
 		the end of it — before the detail, a block of log lines, when there is
@@ -2333,10 +2452,18 @@ class DockerEventMonitor:
 		"""
 		if self._stop.is_set():
 			return True
+		if about and is_muted():
+			at, silent = at or time.time(), sends_silently()
+			def later():
+				with sounding(not silent):
+					self._announce(message, detail, offer=offer, at=at)
+			keep_or_cancel((self.host_id, about, name), later)
+			debug(f"Message [{message}] kept until the mute ends")
+			return True
 		if sends_silently():
 			message = f"{host_label(self.host_id)}{message}"
 		else:
-			message = self._problem(message)
+			message = self._problem(message, at)
 		if detail:
 			message = f"{message}\n{detail}"
 		try:
@@ -2430,6 +2557,16 @@ class HostAvailability:
 		# Said once the mute ends: the user heard it go down, and silence
 		# afterwards would read as still down.
 		self._pending_back = {}
+		# {host_id: when, on the monotonic clock} for the last return of each.
+		self._came_back = {}
+
+	def tells_return(self, host_id, since):
+		"""
+		Whether the return of a host that failed someone at `since`, on the
+		monotonic clock, is said here: because it was announced as down, and
+		will be or has just been announced as back.
+		"""
+		return host_id in self._announced or host_id in self._pending_back or self._came_back.get(host_id, 0) >= since
 
 	@staticmethod
 	def watched(entry):
@@ -2456,6 +2593,7 @@ class HostAvailability:
 				since = self._announced.pop(host_id, None)
 				if since is not None:
 					self._pending_back[host_id] = now - since
+					self._came_back[host_id] = time.monotonic()
 				continue
 			# Down again before its recovery could be told: that is old news.
 			self._pending_back.pop(host_id, None)
@@ -2466,20 +2604,13 @@ class HostAvailability:
 			self._announced[host_id] = since
 			debug(f"Host {host_registry.alias(host_id)} has not answered for {int(now - since)} s ({reason}): announcing it")
 			self._send(get_text("host_down", host_alias(host_id),
-								time_ago(since, get_text("info_ago", human_duration(now - since))), self._reason(reason)))
+								time_ago(since, get_text("info_ago", human_duration(now - since))), reason_text(reason)))
 		if muted:
 			return
 		for host_id, downtime in list(self._pending_back.items()):
 			debug(f"Host {host_registry.alias(host_id)} answers again after {int(downtime)} s: announcing it")
 			self._send(get_text("host_back", host_alias(host_id), human_duration(downtime)))
 		self._pending_back.clear()
-
-	@staticmethod
-	def _reason(reason):
-		"""Why it failed, as text: in the user's language when the words are the bot's own."""
-		if isinstance(reason, host_registry.NoAnswer):
-			return get_text("host_no_answer", reason.seconds)
-		return html.escape(str(reason or "?"))
 
 	def _send(self, message):
 		try:
@@ -2570,6 +2701,13 @@ class EventMonitorSupervisor:
 		self.availability.update({host_id: statuses[host_id] for host_id, entry in entries.items()
 									if entry and host_id in statuses and HostAvailability.watched(entry)})
 
+	def forget_loop(self, host_id, name):
+		"""Ends the restart loop of a container stopped while Docker was waiting to start it again, of which there is no event."""
+		with self._lock:
+			monitor = self._monitors.get(host_id)
+		if monitor is not None:
+			monitor.restart_loops.forget(name)
+
 	def _supervise(self):
 		while True:
 			try:
@@ -2584,6 +2722,9 @@ class EventMonitorSupervisor:
 		thread = threading.Thread(target=self._supervise, daemon=True)
 		thread.start()
 		return thread
+
+
+event_monitors = EventMonitorSupervisor()
 
 
 def update_interval_hours():
@@ -2924,7 +3065,8 @@ class DockerUpdateMonitor:
 		if not (all_updates and anything_new):
 			return
 		if is_muted():
-			debug(f"Message [{get_text('available_updates', len(all_updates))}] omitted because muted")
+			debug(f"Message [{get_text('available_updates', len(all_updates))}] kept until the mute ends")
+			store.state_set("updates_unannounced", True)
 			return
 		send_update_list(all_updates)
 
@@ -3001,7 +3143,7 @@ class DockerUpdateMonitor:
 		# of that image's containers do not ask again in the same pass.
 		pulled = {}
 		for container in containers:
-			if (container.status == "exited" or container.status == "dead") and not store.get("bot.check_update_stopped_containers"):
+			if container.status in ("exited", "dead", "created") and not store.get("bot.check_update_stopped_containers"):
 				debug(f"Ignoring update check for container {container.name} (stopped)")
 				self._decided += 1
 				continue
@@ -3041,6 +3183,9 @@ class DockerUpdateMonitor:
 						# unchecked.
 						debug(f"{container.name} update detected! Updated at the end of the pass")
 						self._auto_targets.append((host_id, container_ref(host_id, container), container.name, label))
+						# Pending until it goes through, which is what clears it:
+						# one that failed was in no list, to try by hand.
+						save_container_update_status(image_with_tag, container.name, has_update, host_id, versions)
 						self._decided += 1
 						continue
 					old_has_update = read_container_update_status(image_with_tag, container.name, host_id)
@@ -3057,15 +3202,13 @@ class DockerUpdateMonitor:
 						continue
 
 					if is_own_container(host_id, container.id, container.name):
-						markup = InlineKeyboardMarkup(row_width = 1)
-						markup.add(InlineKeyboardButton(get_text("button_update"), callback_data=f"confirmUpdate|{container_ref(host_id, container)}", style=buttons.BLUE))
-						if not is_muted() and not cold_cache:
-							sent_message = send_message(message=f'{get_text("available_update")}\n{by_host([(host_id, container_line(container.name, *versions))])}', reply_markup=markup)
-							# Save container cache for this notification
-							if sent_message:
-								save_container_cache(sent_message.chat.id, sent_message.message_id, [container], host_id)
+						if cold_cache:
+							debug(f"The update of {container.name} is not announced: first pass")
+						elif is_muted():
+							debug(f"The update of {container.name} is kept until the mute ends")
+							store.state_set("updates_unannounced", True)
 						else:
-							debug(f"The update of {container.name} is not announced: muted")
+							announce_own_update(container_ref(host_id, container), container.name, versions)
 						# Persist the "already notified" status so the bot is not spammed
 						# every cycle. Other containers reach the equivalent save below
 						# via the grouped-updates flow; the bot's self-update has its
@@ -3836,7 +3979,7 @@ def toggle_in_container_list(data, index, mode):
 		live = manager(host_id).container_named(name)
 	except Exception as e:
 		reason = e.reason if isinstance(e, host_registry.HostUnavailable) else e
-		return alert_text(get_text("host_unreachable", host_alias(host_id), html.escape(str(reason))))
+		return alert_text(host_unusable(host_id, reason))
 	if live is None:
 		return alert_text(get_text("container_does_not_exist", html.escape(name)))
 	data["items"][index] = container_list_items([live])[0]
@@ -3919,7 +4062,7 @@ def build_settings_host(host_id):
 		ok, reason = host_registry.host_status(host_id)
 		lines.append(get_text("settings_host_ok") if ok else get_text("settings_host_failed"))
 		if not ok and reason:
-			lines.append(f"<blockquote>{html.escape(str(reason))}</blockquote>")
+			lines.append(f"<blockquote>{reason_text(reason)}</blockquote>")
 	if entry.get("local"):
 		lines.append("")
 		lines.append(get_text("settings_host_is_local"))
@@ -3946,7 +4089,7 @@ def ask_host_url(user_id, host_id):
 	if entry is None or entry.get("local"):
 		send_settings_menu(screen="hosts")
 		return
-	ask_text_input(user_id, f"host_url:{host_id}", "settings_host_ask_url", back_to="hosts",
+	ask_text_input(user_id, f"host_url:{host_id}", "settings_host_ask_url", back_to="hosts", asked_from=f"host:{host_id}",
 				   prompt_args=(host_alias(host_id), html.escape(entry.get("url", ""))))
 
 def _host_url_check(host_id, url):
@@ -3966,7 +4109,7 @@ def _host_url_check(host_id, url):
 		return None, get_text(key, html.escape(url))
 	except host_registry.HostUnavailable as e:
 		debug(f"New URL {url} for host {host_id} does not answer: {e.reason}")
-		return None, get_text("settings_host_unreachable", html.escape(url), html.escape(str(e.reason)))
+		return None, get_text("settings_host_unreachable", html.escape(url), reason_text(e.reason))
 
 def _apply_host_url(host_id, url, same_daemon):
 	"""Changes the URL, and returns what to say about it."""
@@ -4122,16 +4265,19 @@ def parse_host_definition(raw):
 		return None, None
 
 	named = [part for part in parts if part != url]
+	# A phone writes the first letter in capitals.
+	scheme, remainder = url.split("://", 1)
+	url = f"{scheme.lower()}://{remainder}"
 	if named:
 		return " ".join(named), url
 
 	# No name given: take the host out of the URL, which is what someone would
 	# have called it anyway.
-	remainder = url.split("://", 1)[1]
 	if remainder.startswith("/"):
 		return "local", url
-	authority = remainder.split("/", 1)[0]
-	return authority.split("@")[-1].split(":")[0] or url, url
+	machine = remainder.split("/", 1)[0].split("@")[-1]
+	# An IPv6 goes in brackets, with its own colons inside.
+	return (machine[1:].split("]")[0] if machine.startswith("[") else machine.split(":")[0]) or url, url
 
 
 def build_settings_screen(screen):
@@ -4148,6 +4294,8 @@ def build_settings_screen(screen):
 		return build_settings_hosts()
 	if screen == "telemetry":
 		return build_settings_telemetry()
+	if screen.startswith("host:"):
+		return build_settings_host(screen.split(":", 1)[1]) or build_settings_hosts()
 	return build_settings()
 
 def send_settings_menu(prefix=None, screen="main"):
@@ -4291,7 +4439,8 @@ def mute_for(value, now=None):
 		end = now.replace(hour=MUTE_UNTIL_HOUR, minute=0, second=0, microsecond=0)
 		if end <= now:
 			end += timedelta(days=1)
-		minutes = math.ceil((end - now).total_seconds() / 60)
+		# In real time: the night the clock changes has an hour more, or less.
+		minutes = math.ceil((end.timestamp() - now.timestamp()) / 60)
 	elif value in map(str, MUTE_CHOICES):
 		minutes = int(value)
 	else:
@@ -4299,13 +4448,14 @@ def mute_for(value, now=None):
 	mute(minutes, asked=True)
 	return True
 
-def ask_text_input(user_id, field, prompt_key, back_to="main", prompt_args=(), note="", answers=()):
+def ask_text_input(user_id, field, prompt_key, back_to="main", prompt_args=(), note="", answers=(), asked_from=None):
 	"""
 	Asks for a value that has to be typed rather than picked.
 
 	`back_to` names the settings screen to return to once answered, or is None
 	for /mute, which is reached from the main menu and has nothing to go back
-	to. `prompt_args` fill the prompt's placeholders, `note` goes under it and
+	to. `asked_from` is the one its Back goes to, when it is not the same.
+	`prompt_args` fill the prompt's placeholders, `note` goes under it and
 	`answers` are the buttons that spare typing it.
 	"""
 	debug(f"Running command: ask_text_input({field}) for user {user_id}")
@@ -4318,7 +4468,7 @@ def ask_text_input(user_id, field, prompt_key, back_to="main", prompt_args=(), n
 	text = typed_prompt(prompt_key, *prompt_args)
 	sent = send_message(message=f"{text}\n{note}" if note else text, reply_markup=markup)
 	if sent:
-		save_text_input_state(user_id, field, sent.message_id, back_to, origin)
+		save_text_input_state(user_id, field, sent.message_id, back_to, origin, asked_from)
 
 def question_keyboard(*answers, back_callback=PREVIOUS_SCREEN):
 	"""
@@ -4352,10 +4502,21 @@ def dead_end(message, back=PREVIOUS_SCREEN, answers=()):
 		set_start_origin(sent.chat.id, sent.message_id, origin)
 	return sent
 
+def reason_text(why):
+	"""Why a host cannot be used: in the user's language when the words are the bot's own, and Docker's in a few when not."""
+	if isinstance(why, host_registry.OwnReason):
+		return get_text(why.key, *why.values)
+	return html.escape(host_registry.plain_reason(why or "?"))
+
+def host_unusable(host_id, why, key="host_unreachable"):
+	"""What is said of a host that something was asked of and could not be: that it does not answer, or that the bot does not go to it."""
+	if isinstance(why, host_registry.NotInUse):
+		return get_text("host_not_in_use", host_alias(host_id) if host_registry.host(host_id) else get_text("host_unknown"), reason_text(why))
+	return get_text(key, host_alias(host_id), reason_text(why))
+
 def host_is_silent(host_id, why):
 	"""As dead_end, for a host that does not answer."""
-	return dead_end(get_text("host_unreachable", host_alias(host_id), HostAvailability._reason(host_registry.plain_reason(why)
-																if not isinstance(why, host_registry.NoAnswer) else why)))
+	return dead_end(host_unusable(host_id, why))
 
 def silent_lines(entries):
 	"""The hosts that do not answer, a line each, for a screen that has nothing of theirs."""
@@ -4420,24 +4581,32 @@ def failure_text(key, *args):
 
 def drop_typed_questions(user_id, message_id, chat_id):
 	"""
-	Forgets what this user was asked to type in a message, once a button of it
-	is pressed: whichever it is, the question is left, and their next message
-	is no answer to it.
-	"""
-	for load, clear in ((load_command_request_state, clear_command_request_state),
-						(load_port_check_request_state, clear_port_check_request_state),
-						(load_text_input_state, clear_text_input_state)):
-		pending = load(user_id)
-		# In that chat: a private one and a group number their messages apart.
-		if (isinstance(pending, dict) and pending.get("deleteMessage") == message_id
-				and str(pending.get("asked_in")) == str(chat_id)):
-			clear(user_id)
+	Forgets what was asked to be typed in a message, once a button of it is
+	pressed: whichever it is, the question is left, and the next message is no
+	answer to it. Whoever it was asked: in a group any administrator can take
+	another's question away, and what they wrote next was taken for the answer.
 
-def save_text_input_state(user_id, field, delete_message_id, back_to="main", origin=None):
+	Returns the state of the settings question that was in it, if there was one.
+	"""
+	left = None
+	for user in {str(user_id), *map(str, ADMIN_IDS)}:
+		for load, clear in ((load_command_request_state, clear_command_request_state),
+							(load_port_check_request_state, clear_port_check_request_state),
+							(load_text_input_state, clear_text_input_state)):
+			pending = load(user)
+			# In that chat: a private one and a group number their messages apart.
+			if (isinstance(pending, dict) and pending.get("deleteMessage") == message_id
+					and str(pending.get("asked_in")) == str(chat_id)):
+				clear(user)
+				left = pending if "field" in pending else left
+	return left
+
+def save_text_input_state(user_id, field, delete_message_id, back_to="main", origin=None, asked_from=None):
 	_save_cache("pending_text_input", user_id, asked_here({
 		"field": field,
 		"deleteMessage": delete_message_id,
 		"back_to": back_to,
+		"asked_from": asked_from,
 		# The screen of /start the question was reached from, for the menu
 		# that follows the answer.
 		"origin": origin,
@@ -4504,7 +4673,7 @@ def apply_settings_text_value(field, raw):
 			# Rejected at the point of adding, while the connection details are
 			# still in front of the person typing them.
 			debug(f"Could not add host {url}: {e.reason}")
-			send_message(message=get_text("settings_host_unreachable", html.escape(url), html.escape(str(e.reason))))
+			send_message(message=get_text("settings_host_unreachable", html.escape(url), reason_text(e.reason)))
 			return None
 		return get_text("settings_host_added", html.escape(entry["alias"]))
 
@@ -5224,7 +5393,7 @@ def button_controller(call):
 		# A message that is left is painted over, not gone: a second tap, sent
 		# before the app showed the change, would act again on top of the
 		# answer to the first.
-		if (ctx.repeated and not spec.keeps_message and not ctx.multiAction) or pressed_too_soon(call):
+		if (ctx.repeated and spec.once) or pressed_too_soon(call):
 			debug(f"Button {spec.name} ignored: its message had moved on")
 			if not spec.answer_immediately:
 				answer_callback_quietly(call.id)
@@ -5251,6 +5420,8 @@ def button_controller(call):
 				forget_pressed_message()
 
 		spec.handler(ctx)
+	except host_registry.HostUnavailable as e:
+		_host_did_not_answer(call, spec, e.host_id, e.reason)
 	except Exception as e:
 		error(f"Error executing callback [{spec.name}]: [{str(e)}]")
 		try:
@@ -5303,9 +5474,12 @@ def handle_text(message):
 	if forwarded and _asked_for_channel(userId, chat_id):
 		# As if its id had been typed.
 		message.text = str(forwarded)
-	pending = answerable(load_command_request_state(userId), chat_id)
-	pending_port_check = answerable(load_port_check_request_state(userId), chat_id)
-	pending_input = answerable(load_text_input_state(userId), chat_id)
+	# Imported here and not at the top: schedules builds on this module.
+	import schedules
+	# With more than one question left open, it answers the last one asked.
+	pending, pending_port_check, pending_input = last_asked(
+		answerable(load_command_request_state(userId), chat_id), answerable(load_port_check_request_state(userId), chat_id),
+		answerable(load_text_input_state(userId), chat_id), answerable(schedules.typed_state(userId), chat_id))[:3]
 
 	if pending:
 		command_text = message.text.strip()
@@ -5350,8 +5524,6 @@ def handle_text(message):
 			confirmation = apply_settings_text_value(field, raw_value)
 			send_settings_menu(prefix=confirmation, screen=pending_input.get("back_to") or "main")
 	else:
-		# Imported here and not at the top: schedules builds on this module.
-		import schedules
 		schedules.handle_text(userId, message)
 
 def _execute_container_action(action, containerId, containerName, from_schedule=False):
@@ -5387,7 +5559,7 @@ def _execute_container_action(action, containerId, containerName, from_schedule=
 	try:
 		owner = manager_for(containerId)
 	except host_registry.HostUnavailable as e:
-		message = get_text("host_unreachable", host_alias(ref_host(containerId)), html.escape(str(e.reason)))
+		message = host_unusable(ref_host(containerId), e.reason)
 		replace_message(x, message, failed=True)
 		return message
 	if not from_schedule:
@@ -5458,6 +5630,11 @@ def _finish_progress(started, message):
 	return replace_message(progress, message)
 
 
+def with_failures(text):
+	"""The heading of something that did not go well for all of what it was asked for: without the tick that says it did."""
+	return text.replace("✅", "⚠️", 1)
+
+
 def project_result(key, project_name, failed, total, *args):
 	"""How an action on a whole project went. `failed` are the services it did not work for, which it used to keep quiet about."""
 	project = html.escape(str(project_name))
@@ -5465,7 +5642,7 @@ def project_result(key, project_name, failed, total, *args):
 		return get_text("project_all_failed", project)
 	text = get_text(key, project, *args)
 	if failed:
-		text = text.replace("✅", "⚠️", 1) + get_text("project_except", ", ".join(f"<b>{html.escape(str(name))}</b>" for name in failed))
+		text = with_failures(text) + get_text("project_except", ", ".join(f"<b>{html.escape(str(name))}</b>" for name in failed))
 	return text
 
 
@@ -5477,6 +5654,9 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 		action: Action name ('run', 'stop', 'restart')
 		project_name: Project name
 		show_extended: Whether to show extended messages
+
+	Returns:
+		The names of the containers it worked for
 	"""
 	debug(f"Running command: {action}_compose_project for project {project_name}")
 
@@ -5485,27 +5665,24 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 	# name says nothing about which: two hosts can run the same stack.
 	label = host_label(host_id)
 
-	# Get project information, on the host the project lives on. A broad except
-	# because a host can build its client and fail on the next call.
-	try:
-		owner = manager(host_id)
-		project_info = owner.get_project_info(project_name)
-	except Exception as e:
-		debug(f"Could not read project {project_name}: {e}")
-		project_info = None
+	project_info = project_on(host_id, project_name)
 	if not project_info:
 		dead_end(f'{label}{get_text("error_project_not_found", html.escape(str(project_name)))}')
-		return
+		return []
 
-	# Get containers sorted by dependencies
-	containers = project_info.containers
-	sorted_containers = owner.compose_manager.sort_containers_by_dependencies(containers)
+	# By their dependencies, and without what a `docker compose run` left
+	# behind: Compose does not take it for part of the project either, and
+	# starting one again would repeat whatever it was run for.
+	sorted_containers = manager(host_id).compose_manager.sort_containers_by_dependencies(
+		[container for container in project_info.containers if not ComposeDetector.is_one_off(container)])
 	own = []
 	if action in ('restart', 'stop'):
 		sorted_containers, own = without_the_bot(host_id, sorted_containers)
+	shown = {container.id: name for name, container in project_containers_in_order(project_info)}
 
-	# The services it did not work for, in order and once each.
+	# What it did not work for, in order, and the containers it did.
 	failed = {}
+	worked = {container.name for container in sorted_containers}
 
 	# Per-action configuration
 	if action == 'restart':
@@ -5522,7 +5699,7 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 
 		# Stop containers in reverse order
 		for container in reversed(sorted_containers):
-			service_name = container.labels.get('com.docker.compose.service', container.name)
+			service_name = shown[container.id]
 			if store.get("bot.extended_messages") and show_extended:
 				send_message(message=f'{label}{get_text("stopping_service", html.escape(str(service_name)))}')
 			try:
@@ -5530,12 +5707,13 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 			except Exception as e:
 				error(f"Error stopping {service_name}: {e}")
 				failed[service_name] = True
+				worked.discard(container.name)
 				if show_extended:
 					send_failure(with_log(f'{host_label(host_id)}{get_text("error_stopping_service", html.escape(str(service_name)))}'))
 				tell(container, went_well=False)
 		# Start containers in the correct order
 		for container in sorted_containers:
-			service_name = container.labels.get('com.docker.compose.service', container.name)
+			service_name = shown[container.id]
 			if store.get("bot.extended_messages") and show_extended:
 				send_message(message=f'{label}{get_text("starting_service", html.escape(str(service_name)))}')
 			try:
@@ -5544,6 +5722,7 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 			except Exception as e:
 				error(f"Error starting {service_name}: {e}")
 				failed[service_name] = True
+				worked.discard(container.name)
 				if show_extended:
 					send_failure(with_log(f'{host_label(host_id)}{get_text("error_starting_service", html.escape(str(service_name)))}'))
 				tell(container, went_well=False)
@@ -5554,7 +5733,7 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 		progress = _start_progress(f'{label}{get_text("starting_project", html.escape(str(project_name)))}')
 		# Start containers in the correct order
 		for container in sorted_containers:
-			service_name = container.labels.get('com.docker.compose.service', container.name)
+			service_name = shown[container.id]
 			if store.get("bot.extended_messages") and show_extended:
 				send_message(message=f'{label}{get_text("starting_service", html.escape(str(service_name)))}')
 			try:
@@ -5566,6 +5745,7 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 			except Exception as e:
 				error(f"Error starting {service_name}: {e}")
 				failed[service_name] = True
+				worked.discard(container.name)
 				if show_extended:
 					send_failure(with_log(f'{host_label(host_id)}{get_text("error_starting_service", html.escape(str(service_name)))}'))
 		_finish_progress(progress, f'{host_label(host_id)}{project_result("project_started_success", project_name, failed, len(sorted_containers))}')
@@ -5574,22 +5754,26 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 		progress = _start_progress(f'{label}{get_text("stopping_project", html.escape(str(project_name)))}')
 		# Stop containers in reverse order
 		for container in reversed(sorted_containers):
-			service_name = container.labels.get('com.docker.compose.service', container.name)
+			service_name = shown[container.id]
 			if store.get("bot.extended_messages") and show_extended:
 				send_message(message=f'{label}{get_text("stopping_service", html.escape(str(service_name)))}')
 			try:
 				stop_container(container)
+				if container.status == "restarting":
+					event_monitors.forget_loop(host_id, container.name)
 			except Exception as e:
 				error(f"Error stopping {service_name}: {e}")
 				failed[service_name] = True
+				worked.discard(container.name)
 				if show_extended:
 					send_failure(with_log(f'{host_label(host_id)}{get_text("error_stopping_service", html.escape(str(service_name)))}'))
 		_finish_progress(progress, f'{host_label(host_id)}{project_result("project_stopped_success", project_name, failed, len(sorted_containers))}')
 		_tell_bot_skipped(host_id, own)
+	return sorted(worked)
 
 def restart_compose_project(project_name, host_id=None):
 	"""Restarts a complete Docker Compose project respecting dependency order."""
-	_execute_compose_project_action('restart', project_name, host_id=host_id)
+	return _execute_compose_project_action('restart', project_name, host_id=host_id)
 
 def _container_has_healthcheck(container):
 	"""True if `container` has a non-NONE healthcheck configured."""
@@ -5915,7 +6099,7 @@ def _restart_dependents(owner, dependents, updated_service_name, new_parent_cont
 	done = get_text("dependent_services_restarted_success", parent_display_name, dependent_count)
 	if failed:
 		# Told even by an update that keeps its steps to itself: they are down.
-		update_notify(owner.host_id, get_reply_chat_id())(done.replace("✅", "⚠️", 1) + get_text(
+		update_notify(owner.host_id, get_reply_chat_id())(with_failures(done) + get_text(
 			"project_except", ", ".join(f"<b>{html.escape(name)}</b>" for name in failed)))
 		return
 	send_fn(done)
@@ -6526,6 +6710,8 @@ def _update_containers_quietly(targets, tag=None, send=None, up_to_date=(), miss
 		summary = update_result_text(host_id, name, *versions, ok=bool(updated), up_to_date=bool(current))
 	else:
 		summary = get_text("updated_batch", len(updated), total)
+		if failed:
+			summary = with_failures(summary)
 		if updated:
 			summary += "\n" + lines(updated)
 		if failed:
@@ -6586,11 +6772,11 @@ def auto_update_offer(ref, name):
 
 def run_compose_project(project_name, host_id=None):
 	"""Starts a complete Docker Compose project respecting dependency order."""
-	_execute_compose_project_action('run', project_name, host_id=host_id)
+	return _execute_compose_project_action('run', project_name, host_id=host_id)
 
 def stop_compose_project(project_name, host_id=None):
 	"""Stops a complete Docker Compose project respecting dependency order."""
-	_execute_compose_project_action('stop', project_name, host_id=host_id)
+	return _execute_compose_project_action('stop', project_name, host_id=host_id)
 
 def delete_compose_project(project_name, host_id=None):
 	"""
@@ -6607,17 +6793,16 @@ def delete_compose_project(project_name, host_id=None):
 	label = host_label(host_id)
 
 	# Get project information, on the host the project lives on
-	try:
-		project_info = manager(host_id).get_project_info(project_name)
-	except Exception as e:
-		debug(f"Could not read project {project_name}: {e}")
-		project_info = None
+	project_info = project_on(host_id, project_name)
 	if not project_info:
 		dead_end(f'{label}{get_text("error_project_not_found", html.escape(str(project_name)))}')
 		return
 
-	# Get the project's containers, never the bot's own
+	# The project's containers, never the bot's own, and first the ones that
+	# need the others.
 	containers, own = without_the_bot(host_id, project_info.containers)
+	containers = manager(host_id).compose_manager.sort_containers_by_dependencies(containers)[::-1]
+	shown = {container.id: name for name, container in project_containers_in_order(project_info)}
 	container_count = len(containers)
 
 	# The progress line, gone when the work is done, as for the other project actions
@@ -6626,11 +6811,11 @@ def delete_compose_project(project_name, host_id=None):
 	# Delete each container
 	failed = []
 	for container in containers:
-		service_name = container.labels.get('com.docker.compose.service', container.name)
+		service_name = shown[container.id]
 		if store.get("bot.extended_messages"):
 			send_message(message=f'{label}{get_text("deleting_service", html.escape(str(service_name)))}')
 		try:
-			container.remove(force=True)
+			remove_container(container)
 			forget_container(host_id, container.name)
 		except Exception as e:
 			error(f"Error deleting {service_name}: {e}")
@@ -6911,7 +7096,7 @@ def mute(minutes, asked=False, extend_only=False):
 		store.state_set("mute_until", time.time() + minutes * 60)
 		debug(f"Bot muted for {minutes} minutes")
 		if asked or store.get("bot.extended_messages"):
-			send_message(message=get_text("muted", day_and_time(datetime.now() + timedelta(minutes=minutes))))
+			send_message(message=get_text("muted", day_and_time(datetime.fromtimestamp(time.time() + minutes * 60))))
 		# Daemon como todo lo demás que el bot arranca: sin eso el intérprete
 		# espera a unirlo al salir, así que un /mute de una hora dejaba al
 		# contenedor sin apagarse hasta que Docker lo mataba a SIGKILL.
@@ -6939,6 +7124,60 @@ def unmute(asked=False):
 		debug("Bot unmuted")
 		if asked or store.get("bot.extended_messages"):
 			send_message(message=get_text("unmuted"))
+	# On a thread of its own: it asks the hosts, and goes where the notices go
+	# rather than where the mute was ended from.
+	threading.Thread(target=say_what_was_kept, name="after-mute", daemon=True).start()
+
+# The bot's own notices that are said once and came while muted, by what they
+# are about. Dropped, nothing would ever say them again.
+_unsaid = {}
+_unsaid_lock = threading.Lock()
+
+def keep_or_cancel(about, say):
+	"""
+	Keeps `say`, which says something, for when the mute ends.
+
+	Another one about the same thing while the first waits is that it is over
+	—a container that was missing and is back—: neither is news then.
+	"""
+	with _unsaid_lock:
+		if _unsaid.pop(about, None) is None:
+			_unsaid[about] = say
+
+def forget_kept(about):
+	"""What it was about is gone: nothing is to be said of it any more."""
+	with _unsaid_lock:
+		_unsaid.pop(about, None)
+
+def notify_or_keep(about, message):
+	"""Sends one of the bot's own notices, or keeps it for when the mute ends: see keep_or_cancel."""
+	if is_muted():
+		debug(f"Message [{message}] kept until the mute ends")
+		keep_or_cancel(about, lambda: send_message_to_notification_channel(message=message))
+		return
+	send_message_to_notification_channel(message=message)
+
+def say_what_was_kept():
+	"""Says, once the mute has ended, what came during it and nothing would say again."""
+	with _unsaid_lock:
+		kept = list(_unsaid.values())
+		_unsaid.clear()
+	for say in kept:
+		try:
+			say()
+		except Exception as e:
+			error(f"Could not say something kept while muted. Error: [{e}]")
+	# On disk, as the updates themselves are: a check that finds one takes it
+	# for announced, also after a restart.
+	if store.state_get("updates_unannounced"):
+		store.state_set("updates_unannounced", False)
+		own, others = [], []
+		for ref, name in pending_updates():
+			(own if is_own_container(ref_host(ref), ref_id(ref), name) else others).append([ref, name])
+		if others:
+			send_update_list(others)
+		for ref, name in own:
+			announce_own_update(ref, name)
 
 def _mute_until():
 	"""Epoch second the mute expires at, or 0 when not muted."""
@@ -7097,6 +7336,14 @@ def _read_stats(stats):
 	return result
 
 
+def last_check_moment(host_id, name):
+	"""When a container was last checked for an update, as an epoch second, or None."""
+	try:
+		return datetime.fromisoformat(store.update_checked_at(host_id, name) or "").timestamp()
+	except ValueError:
+		return None
+
+
 def gather_container_info(owner, container):
 	"""
 	Everything /info shows about a container, as plain values.
@@ -7113,14 +7360,15 @@ def gather_container_info(owner, container):
 	host_config = attrs.get("HostConfig") or {}
 	state = attrs.get("State") or {}
 	labels = config.get("Labels") or {}
-	now = datetime.now(timezone.utc)
 	status = container.status
 	info = {
 		"name": container.name,
 		"host": None if host_registry.is_single_host() else host_registry.alias(host_id),
 		"own": is_own_container(host_id, container.id, container.name),
 		"status": status,
-		"health": (state.get("Health") or {}).get("Status"),
+		# Docker keeps the last one of a container that stopped: "unhealthy",
+		# for any that was stopped on purpose.
+		"health": (state.get("Health") or {}).get("Status") if status in (*STATES_UP, "paused") else None,
 		"restarts": attrs.get("RestartCount", 0),
 		# Twelve, as `docker ps` shows them: the five the buttons carry are an
 		# internal shorthand, not something to read.
@@ -7132,8 +7380,9 @@ def gather_container_info(owner, container):
 	# Since when it is in the state it is in.
 	moment = _parse_docker_time(state.get("StartedAt") if status in ("running", "paused", "restarting") else state.get("FinishedAt"))
 	if moment:
-		info["since"] = _local_time(moment)
-		info["since_seconds"] = (now - moment).total_seconds()
+		# The moment and not how long ago: it is kept, to be drawn again when a
+		# button of the message is pressed, and "since" went forward with it.
+		info["since_at"] = moment.timestamp()
 	if status in ("exited", "dead"):
 		info["oom"] = bool(state.get("OOMKilled"))
 		if state.get("ExitCode") is not None:
@@ -7172,12 +7421,7 @@ def gather_container_info(owner, container):
 	info["has_update"] = (False if info["update_mode"] == "ignore"
 						  else read_container_update_status(info["image"], container.name, host_id))
 	info["update_versions"] = store.update_versions(host_id, container.name)
-	checked = store.update_checked_at(host_id, container.name)
-	if checked:
-		try:
-			info["last_check_seconds"] = (datetime.now() - datetime.fromisoformat(checked)).total_seconds()
-		except ValueError:
-			pass
+	info["last_check_at"] = last_check_moment(host_id, container.name)
 	info["schedules"] = [
 		(task["name"], task["cron"]) for task in schedule_manager.all()
 		if task["enabled"] and task["container"] == container.name and task["host"] == host_id]
@@ -7187,8 +7431,8 @@ def gather_container_info(owner, container):
 		info["stats"] = container_stats(container)
 	if host_config.get("NanoCpus"):
 		info["cpu_limit"] = host_config["NanoCpus"] / 1e9
-	elif host_config.get("CpuQuota") and host_config.get("CpuPeriod"):
-		info["cpu_limit"] = host_config["CpuQuota"] / host_config["CpuPeriod"]
+	elif (host_config.get("CpuQuota") or 0) > 0:
+		info["cpu_limit"] = host_config["CpuQuota"] / (host_config.get("CpuPeriod") or DEFAULT_CPU_PERIOD)
 	info["memory_limit"] = host_config.get("Memory") or None
 	gpus = [r for r in host_config.get("DeviceRequests") or []
 			if "gpu" in [cap for group in (r.get("Capabilities") or []) for cap in group]]
@@ -7219,14 +7463,10 @@ def gather_container_info(owner, container):
 	info["shared_by"] = sorted(names[c.id] for c in neighbours
 								if ((c.attrs.get("HostConfig") or {}).get("NetworkMode") or "") in refs)
 	ports = []
-	bindings = ((attrs.get("NetworkSettings") or {}).get("Ports") if status == "running" else None) or host_config.get("PortBindings") or {}
-	for container_port, host_bindings in bindings.items():
-		for binding in host_bindings or []:
-			host_ip = binding.get("HostIp") or ""
-			published = binding.get("HostPort") or ""
-			entry = f"{published} → {container_port}" if host_ip in ("", "0.0.0.0", "::") else f"{host_ip}:{published} → {container_port}"
-			if entry not in ports:
-				ports.append(entry)
+	for host_ip, published, inside in published_ports(container):
+		entry = f"{published} → {inside}" if host_ip in ("", "0.0.0.0", "::") else f"{host_ip}:{published} → {inside}"
+		if entry not in ports:
+			ports.append(entry)
 	# By number, and not in the order Docker keeps them, which is any.
 	info["ports"] = sorted(ports, key=lambda entry: int(re.search(r"(\d*) →", entry).group(1) or 0))
 
@@ -7248,12 +7488,13 @@ def gather_container_info(owner, container):
 		# A sparse listing has no `.labels`: they are in its raw attributes.
 		def sparse_labels(c):
 			return c.attrs.get("Labels") or {}
-		info["dependents"] = sorted(
+		# Its replicas are one service.
+		info["dependents"] = sorted({
 			sparse_labels(c).get("com.docker.compose.service") or names.get(c.id, "")
 			for c in neighbours
 			if sparse_labels(c).get("com.docker.compose.project") == project and c.id != container.id
 			and service in [d.split(":")[0].strip() for d in
-							sparse_labels(c).get("com.docker.compose.depends_on", "").split(",") if d.strip()])
+							sparse_labels(c).get("com.docker.compose.depends_on", "").split(",") if d.strip()]})
 	return info
 
 
@@ -7439,14 +7680,8 @@ def repaint_info(call_id, chat_id, message_id, ref, alert=None, found=None):
 		return
 	host_id = ref_host(ref)
 	gathered.update(update_mode=mode, update_mode_label=label, has_update=pending,
-					update_versions=store.update_versions(host_id, container.name))
-	gathered.pop("last_check_seconds", None)
-	checked = store.update_checked_at(host_id, container.name)
-	if checked:
-		try:
-			gathered["last_check_seconds"] = (datetime.now() - datetime.fromisoformat(checked)).total_seconds()
-		except ValueError:
-			pass
+					update_versions=store.update_versions(host_id, container.name),
+					last_check_at=last_check_moment(host_id, container.name))
 	write_cache_item(_info_key(chat_id, message_id), gathered)
 	edit_message_text(render_container_info(gathered), chat_id, message_id, reply_markup=markup)
 	answer_callback_quietly(call_id, text=_fit_alert(alert), show_alert=bool(alert))
@@ -7489,12 +7724,14 @@ def _confirm_prune_action(prune_type, host_id=None):
 	host_id = host_id or host_registry.local_host_id()
 	# Callers pass either "images" or "Images"; the callback name is capitalised.
 	kind = prune_type.capitalize()
-	question = get_text(f"confirm_prune_{kind.lower()}")
 	try:
-		unused = manager(host_id).prune_preview(kind.lower())
+		owner = manager(host_id)
+		unused = owner.prune_preview(kind.lower())
 	except (host_registry.HostUnavailable, requests.exceptions.ConnectionError) as e:
 		host_is_silent(host_id, getattr(e, "reason", None) or e)
 		return
+	named_too = kind == "Volumes" and owner.prunes_named_volumes()
+	question = get_text("confirm_prune_volumes_named" if named_too else f"confirm_prune_{kind.lower()}")
 	if unused is not None:
 		if not unused.count:
 			dead_end(f'{host_label(host_id)}{get_text("prune_nothing", get_text(f"button_{kind.lower()}"))}')
@@ -7699,12 +7936,14 @@ def _send_exec_result(containerId, containerName, command, result, only_failures
 	shown = telegram_head(command, EXEC_COMMAND_SHOWN)
 	if shown != command:
 		shown += "…"
-	inline = telegram_head(output, EXEC_OUTPUT_INLINE)
+	# The file, when there is one, has it as it came.
+	readable = plain_log(output)
+	inline = telegram_head(readable, EXEC_OUTPUT_INLINE)
 	message = f'{label}{get_text("executed_command", containerName, html.escape(shown), html.escape(inline))}'
 	if failed:
 		message += f'\n\n{get_text("exec_exit_code", str(exit_code))}'
 	send_message(message=message)
-	if inline != output:
+	if inline != readable:
 		send_document(document=get_temporal_file(output, f"exec_{containerName}"),
 					caption=f'{label}{get_text("exec_output_attached", containerName)}')
 
@@ -8156,19 +8395,17 @@ def picker_page_key(chat_id, message_id):
 	"""Cache key for the page a container picker is showing."""
 	return f"picker_page_{chat_id}_{message_id}"
 
-def build_hierarchical_keyboard(containers, action_type, exclude_own=False, filter_standalone_status=None, filter_projects_with_all_status=None, marked_names=None, host_id=None, back_to_hosts=False, page=0):
+def build_hierarchical_keyboard(containers, action_type, marked_names=None, host_id=None, back_to_hosts=False, page=0):
 	"""
 	Build hierarchical keyboard with Compose projects and standalone containers.
 	Level 1: Shows projects (📦) and standalone containers (🐳)
 
 	Args:
-		containers: List of container objects
+		containers: The host's containers, all of them: offered_containers picks
+			the ones the action is offered for
 		action_type: Type of action (Restart, Stop, Run)
-		exclude_own: Whether to leave the bot's own container out
-		filter_standalone_status: Optional list of statuses to filter standalone containers (e.g., ['running', 'restarting'])
-		filter_projects_with_all_status: Optional list of statuses - hide projects where ALL containers have these statuses
 		marked_names: Optional set of container names already acted upon in a
-			multi-action session; they show a check instead of their status emoji
+			multi-action session; see acted_on
 		back_to_hosts: Whether the list was reached by choosing a host, and
 			so offers going back to that choice
 
@@ -8176,17 +8413,15 @@ def build_hierarchical_keyboard(containers, action_type, exclude_own=False, filt
 		InlineKeyboardMarkup: Keyboard with projects and standalone containers
 	"""
 	host_id = host_id or host_registry.local_host_id()
-	owner = manager(host_id)
 	markup = InlineKeyboardMarkup(row_width=button_columns())
 
 	# Separate containers into projects and standalone
 	project_containers = {}  # {project_name: [containers]}
 	standalone_containers = []
 
+	if PICKER_ACTIONS.get(action_type, {}).get("exclude_own"):
+		containers = without_the_bot(host_id, containers)[0]
 	for container in containers:
-		if exclude_own and is_own_container(host_id, container.id, container.name):
-			continue
-
 		labels = container.labels or {}
 		project_name = labels.get('com.docker.compose.project')
 
@@ -8213,31 +8448,11 @@ def build_hierarchical_keyboard(containers, action_type, exclude_own=False, filt
 
 	# Add project buttons (sorted)
 	for project_name in sorted(project_containers.keys()):
-		# Apply project filter if specified (hide projects where ALL containers have the specified statuses)
-		if filter_projects_with_all_status:
-			project_info = owner.get_project_info(project_name)
-			if project_info:
-				all_containers = project_info.containers
-				# Check if ALL containers in the project have one of the filtered statuses
-				if all_containers and all(c.status in filter_projects_with_all_status for c in all_containers):
-					continue  # Skip this project
-
-		# Get container count (filtered by status if applicable)
-		project_info = owner.get_project_info(project_name)
-		if project_info:
-			# The bot is not offered, so it is not counted either: the number
-			# is what the project's buttons will act on.
-			counted = project_info.containers
-			if exclude_own:
-				counted = without_the_bot(host_id, counted)[0]
-			if filter_standalone_status:
-				# Count only containers matching the filter
-				container_count = sum(1 for c in counted if c.status in filter_standalone_status)
-			else:
-				# Show total count
-				container_count = len(counted)
-		else:
-			container_count = len(project_containers[project_name])
+		# As many as its screen will list. With none it is not offered: one with
+		# nothing left but the bot was, as "(0)", and led to an empty screen.
+		container_count = len(offered_containers(action_type, host_id, project_containers[project_name]))
+		if not container_count:
+			continue
 		botones.append(
 			InlineKeyboardButton(
 				f"📦 {project_name} ({container_count})",
@@ -8261,11 +8476,7 @@ def build_hierarchical_keyboard(containers, action_type, exclude_own=False, filt
 	}
 
 	# Add standalone container buttons (sorted: bot first, then running, then stopped - all alphabetically)
-	for container in sort_containers_by_priority(standalone_containers):
-		# Apply status filter if specified (only for standalone containers)
-		if filter_standalone_status and container.status not in filter_standalone_status:
-			continue
-
+	for container in sort_containers_by_priority(offered_containers(action_type, host_id, standalone_containers)):
 		status_emoji = get_status_emoji(container.status, container.name, container, host_id)
 
 		# Determine callback action based on action_type
@@ -8273,7 +8484,7 @@ def build_hierarchical_keyboard(containers, action_type, exclude_own=False, filt
 		if action_lower in standalone_action_config:
 			# Use configured callback for special actions
 			callback_action = standalone_action_config[action_lower]
-		elif container.status in ['running', 'restarting']:
+		elif container.status in STATES_UP:
 			# For running containers, use the action type (restart/stop)
 			callback_action = action_lower
 		else:
@@ -8281,10 +8492,8 @@ def build_hierarchical_keyboard(containers, action_type, exclude_own=False, filt
 			callback_action = "run"
 
 		botones.append(
-			# Containers already acted upon in a multi-action session carry a
-			# check, so the list stays scannable
 			buttons.container_button(
-				"✅" if marked_names and container.name in marked_names else status_emoji,
+				"✅" if acted_on(action_type, container, marked_names) else status_emoji,
 				container.name, f"{callback_action}|{container_ref(host_id, container)}")
 		)
 
@@ -8317,18 +8526,21 @@ def build_hierarchical_keyboard(containers, action_type, exclude_own=False, filt
 
 	return markup, standalone_containers
 
-# Every action that offers a level-1 container picker, and the parameters it
-# uses. Kept here rather than in each command so that repainting a host picker
-# can look them up instead of carrying them in callback_data.
+# The states of a container that is up, crash-looping included.
+STATES_UP = ("running", "restarting")
+
+# Every action that offers a container picker, and the parameters it uses.
+# `statuses` are the states it is offered for, all of them when it is missing.
+# The only place that says so: the list as it is sent, as it is painted again
+# and inside a project each had their own copy, and /exec lost the bot from its
+# list on coming back from a project.
 PICKER_ACTIONS = {
 	"Run": {
 		"container_callback": "run",
 		"prompt_key": "start_a_container",
 		"empty_key": "no_containers_to_start",
-		"comando": "",
 		"exclude_own": True,
-		"filter_standalone_status": ["exited", "stopped", "paused", "created"],
-		"filter_projects_with_all_status": ["running", "restarting"],
+		"statuses": ("exited", "stopped", "paused", "created"),
 		"multi_action": "Run",
 	},
 	"Stop": {
@@ -8336,8 +8548,7 @@ PICKER_ACTIONS = {
 		"prompt_key": "stop_a_container",
 		"empty_key": "no_containers_to_stop",
 		"exclude_own": True,
-		"filter_standalone_status": ["running", "restarting"],
-		"filter_projects_with_all_status": ["exited", "stopped", "paused", "created"],
+		"statuses": STATES_UP,
 		"multi_action": "Stop",
 	},
 	"Restart": {
@@ -8371,24 +8582,31 @@ PICKER_ACTIONS = {
 		"container_callback": "askCommand",
 		"prompt_key": "exec_command_container",
 		"empty_key": "no_containers_for_exec",
-		"filter_standalone_status": ["running", "restarting"],
-		"filter_projects_with_all_status": ["exited", "paused", "dead", "created"],
+		"statuses": STATES_UP,
 	},
 }
 
 
-def send_picker(action_type):
-	"""Sends the level-1 picker for one of PICKER_ACTIONS."""
-	spec = PICKER_ACTIONS[action_type]
-	return send_container_picker(
-		action_type,
-		spec["prompt_key"],
-		spec["empty_key"],
-		comando=spec.get("comando", ""),
-		exclude_own=spec.get("exclude_own", False),
-		filter_standalone_status=spec.get("filter_standalone_status"),
-		filter_projects_with_all_status=spec.get("filter_projects_with_all_status"),
-		multi_action=spec.get("multi_action"))
+def offered_containers(action_type, host_id, containers):
+	"""The ones of these an action is offered for: in a state it applies to, and not the bot where it cannot be done to it."""
+	spec = PICKER_ACTIONS.get(action_type, {})
+	statuses = spec.get("statuses")
+	return [container for container in containers
+			if (not statuses or container.status in statuses)
+			and not (spec.get("exclude_own") and is_own_container(host_id, container.id, container.name))]
+
+
+def acted_on(action_type, container, marked_names):
+	"""
+	Whether a list shows a container with a check, for having been acted on
+	from it already.
+
+	Only in /restart, where it stays in the list, and while it is up. In /stop
+	and /run what worked leaves the list: whatever is still there, or back, is
+	in the state it shows, and a check said "done" of one that had fallen over
+	as soon as it was started.
+	"""
+	return bool(marked_names) and action_type.lower() == "restart" and container.name in marked_names and container.status in STATES_UP
 
 
 # Which action each command opens a picker for, so a typed argument and a
@@ -8615,37 +8833,10 @@ def render_prune_types(chat_id, message_id, host_id):
 					reply_markup=prune_types_keyboard(host_id))
 
 
-def _picker_has_anything(containers, exclude_own, filter_standalone_status,
-						filter_projects_with_all_status, owner, host_id=None):
+def send_picker(action_type):
 	"""
-	Whether an action has anything to offer on one host.
-
-	Mirrors the filtering the keyboard applies, so a host button never leads to
-	an empty list.
-	"""
-	for container in containers:
-		if exclude_own and is_own_container(host_id, container.id, container.name):
-			continue
-		project_name = (container.labels or {}).get("com.docker.compose.project")
-		if project_name:
-			if not filter_projects_with_all_status:
-				return True
-			info = owner.get_project_info(project_name)
-			if not info or not info.containers:
-				return True
-			if not all(c.status in filter_projects_with_all_status for c in info.containers):
-				return True
-			continue
-		if not filter_standalone_status or container.status in filter_standalone_status:
-			return True
-	return False
-
-
-def send_container_picker(action_type, prompt_key, empty_key, comando="",
-						exclude_own=False, filter_standalone_status=None,
-						filter_projects_with_all_status=None, multi_action=None):
-	"""
-	Sends the level-1 picker for an action and remembers what it offered.
+	Sends the level-1 picker for one of PICKER_ACTIONS and remembers what it
+	offered.
 
 	Every reachable host is consulted. The host level only appears when more
 	than one of them has something to offer: a host button leading to a single
@@ -8654,22 +8845,16 @@ def send_container_picker(action_type, prompt_key, empty_key, comando="",
 
 	Returns the sent message, or None when nothing was offered.
 	"""
-	sections, answering = [], hosts_with_containers(comando)
-	for entry, owner, containers in answering:
-		if _picker_has_anything(containers, exclude_own, filter_standalone_status,
-								filter_projects_with_all_status, owner, entry["id"]):
-			sections.append((entry, owner, containers))
+	answering = hosts_with_containers()
+	sections = _with_something_to_offer(action_type, answering)
 
 	if not sections:
-		nothing_to_show(_with_not_found(get_text(empty_key)), unreachable_hosts(answering))
+		nothing_to_show(_with_not_found(get_text(PICKER_ACTIONS[action_type]["empty_key"])), unreachable_hosts(answering))
 		return None
 
 	if len(sections) == 1:
 		entry, _, containers = sections[0]
-		return _send_picker_for_host(
-			entry, containers, action_type, prompt_key, exclude_own,
-			filter_standalone_status, filter_projects_with_all_status, multi_action,
-			name_host=not host_registry.is_single_host())
+		return _send_picker_for_host(entry, containers, action_type, name_host=not host_registry.is_single_host())
 
 	# More than one host has something: offer the hosts first.
 	# No session yet: which host the menu is showing is only decided once one
@@ -8688,14 +8873,10 @@ def _with_not_found(prompt):
 	return "\n".join(filter(None, (head, get_text("container_not_found", html.escape(name)), rest)))
 
 
-def _picker_sections(action_type):
+def _with_something_to_offer(action_type, sections):
 	"""The hosts that have something to offer for a picker action, as (entry, owner, containers)."""
-	spec = PICKER_ACTIONS[action_type]
-	return [(entry, owner, containers)
-			for entry, owner, containers in hosts_with_containers(spec.get("comando", ""))
-			if _picker_has_anything(containers, spec.get("exclude_own", False),
-									spec.get("filter_standalone_status"),
-									spec.get("filter_projects_with_all_status"), owner, entry["id"])]
+	return [(entry, owner, containers) for entry, owner, containers in sections
+			if offered_containers(action_type, entry["id"], containers)]
 
 
 def _host_picker_markup(action_type, sections):
@@ -8721,7 +8902,7 @@ def render_host_picker(chat_id, message_id, action_type):
 		warning(f"Unknown picker action: {action_type}")
 		return
 	clear_multi_action(chat_id, message_id)
-	sections = _picker_sections(action_type)
+	sections = _with_something_to_offer(action_type, hosts_with_containers())
 	if not sections:
 		edit_message_text(get_text(PICKER_ACTIONS[action_type]["empty_key"]), chat_id, message_id,
 						reply_markup=start_dead_end_markup(chat_id, message_id))
@@ -8730,17 +8911,12 @@ def render_host_picker(chat_id, message_id, action_type):
 					reply_markup=_host_picker_markup(action_type, sections))
 
 
-def _send_picker_for_host(entry, containers, action_type, prompt_key, exclude_own,
-						filter_standalone_status, filter_projects_with_all_status,
-						multi_action, name_host=False):
+def _send_picker_for_host(entry, containers, action_type, name_host=False):
 	"""Sends one host's level-1 keyboard, naming the host when it is not the only one."""
-	markup, standalone = build_hierarchical_keyboard(
-		containers, action_type, exclude_own,
-		filter_standalone_status=filter_standalone_status,
-		filter_projects_with_all_status=filter_projects_with_all_status,
-		host_id=entry["id"])
+	spec = PICKER_ACTIONS[action_type]
+	markup, standalone = build_hierarchical_keyboard(containers, action_type, host_id=entry["id"])
 
-	prompt = _with_not_found(get_text(prompt_key))
+	prompt = _with_not_found(get_text(spec["prompt_key"]))
 	if name_host:
 		prompt = f'{host_label(entry["id"])}{prompt}'
 
@@ -8752,8 +8928,8 @@ def _send_picker_for_host(entry, containers, action_type, prompt_key, exclude_ow
 		delete_cache_item(host_level_key(sent.chat.id, sent.message_id))
 	if sent and standalone:
 		save_container_cache(sent.chat.id, sent.message_id, standalone, entry["id"])
-	if sent and multi_action and store.get("bot.multi_selection"):
-		save_multi_action(sent.chat.id, sent.message_id, multi_action, host_id=entry["id"])
+	if sent and spec.get("multi_action") and store.get("bot.multi_selection"):
+		save_multi_action(sent.chat.id, sent.message_id, spec["multi_action"], host_id=entry["id"])
 	return sent
 
 
@@ -8776,7 +8952,7 @@ def render_picker_for_host(chat_id, message_id, action_type, host_id):
 		return
 	try:
 		owner = manager(host_id)
-		containers = owner.list_containers(comando=spec.get("comando", ""))
+		containers = owner.list_containers()
 	except host_registry.HostUnavailable as e:
 		leave_message(message_id, chat_id)
 		host_is_silent(host_id, e.reason)
@@ -8790,11 +8966,10 @@ def render_picker_for_host(chat_id, message_id, action_type, host_id):
 		host_is_silent(host_id, e)
 		return
 
-	markup, standalone = build_hierarchical_keyboard(
-		containers, action_type, spec.get("exclude_own", False),
-		filter_standalone_status=spec.get("filter_standalone_status"),
-		filter_projects_with_all_status=spec.get("filter_projects_with_all_status"),
-		host_id=host_id, back_to_hosts=True)
+	markup, standalone = build_hierarchical_keyboard(containers, action_type, host_id=host_id, back_to_hosts=True)
+	# From its first page: the one kept was of another host's list, which this
+	# one jumped to as soon as something was done in it.
+	delete_cache_item(picker_page_key(chat_id, message_id))
 	# Remembered on the message, so the list rebuilt after entering a project
 	# or acting on a container keeps its way back. A picker that skipped the
 	# choice of host, because only one had anything, has no choice to go back to.
@@ -8809,16 +8984,6 @@ def render_picker_for_host(chat_id, message_id, action_type, host_id):
 	prompt = f'{host_label(host_id)}{get_text(spec["prompt_key"])}'
 	edit_message_text(prompt, chat_id, message_id, reply_markup=markup)
 
-
-# Status filters applied inside a Compose project (Level 2). They mirror the
-# Level 1 filters so the count on the project button and the list you get after
-# entering it always agree: /run only offers stopped services, /stop only
-# running ones. Actions missing here show every service in the project.
-PROJECT_LEVEL2_STATUS_FILTERS = {
-	'run': ['exited', 'stopped', 'paused', 'created'],
-	'stop': ['running', 'restarting'],
-	'exec': ['running', 'restarting'],
-}
 
 def build_project_level2_menu(action_type, project_name, chatId, messageId, marked_names=None, host_id=None):
 	"""
@@ -8836,7 +9001,7 @@ def build_project_level2_menu(action_type, project_name, chatId, messageId, mark
 		tuple: (markup, text) or None if the project does not exist
 	"""
 	host_id = host_id or host_registry.local_host_id()
-	project_info = project_info_or_none(host_id, project_name)
+	project_info = project_on(host_id, project_name)
 
 	if not project_info:
 		return None
@@ -8856,9 +9021,8 @@ def build_project_level2_menu(action_type, project_name, chatId, messageId, mark
 	markup = build_compose_project_level2_keyboard(
 		project_info,
 		project_name,
-		action_type.lower(),
-		f'backTo{action_type}Level1',  # Use action_type as-is (already has correct capitalization)
-		filter_status=PROJECT_LEVEL2_STATUS_FILTERS.get(action_type.lower()),
+		action_type,
+		f'backTo{action_type}Level1',
 		marked_names=marked_names,
 		host_id=host_id
 	)
@@ -8892,22 +9056,6 @@ def handle_enter_project_level2(action_type, project_name, chatId, messageId, ma
 
 	markup, text = menu
 	edit_message_text(text, chatId, messageId, reply_markup=markup)
-
-def get_project_container_names(project_name, host_id=None):
-	"""
-	Names of every container in a Compose project, empty when it is unknown or
-	its host cannot be reached.
-
-	Broad except on purpose: a host can build its client and fail on the very
-	next call, and get_project_info does not absorb that. Raising here would
-	take down whatever was iterating over projects.
-	"""
-	try:
-		project_info = manager(host_id or host_registry.local_host_id()).get_project_info(project_name)
-	except Exception as e:
-		debug(f"Could not read project {project_name} on {host_id}: {e}")
-		return []
-	return [c.name for c in project_info.containers] if project_info else []
 
 def enter_project_multi_aware(action_type, project_name, chatId, messageId, host_id=None):
 	"""
@@ -8968,17 +9116,17 @@ def close_multi_action_menu(chatId, messageId):
 	clear_multi_action(chatId, messageId)
 	clear_container_cache(chatId, messageId)
 
-def refresh_multi_action_menu(chatId, messageId, container_names=None, succeeded=True):
+def refresh_multi_action_menu(chatId, messageId, container_names=None, succeeded=True, pressed=None):
 	"""
 	Repaints a /run, /stop or /restart menu after one of its buttons was pressed,
 	so the user can keep acting on more containers without reopening it.
 
 	The keyboard is rebuilt from the live Docker state, so this must run *after*
-	the Docker action has finished. Containers already acted upon are marked with
-	a check; for /run and /stop the status filters drop them from the list
-	altogether. A project list that runs out of services steps back to the top
-	level, and a top level with nothing left closes itself, or goes back to
-	/start when it was opened from there.
+	the Docker action has finished. In /restart what was already acted upon is
+	marked with a check; /run and /stop no longer offer it. A project list that
+	runs out of services steps back to the top level, and a top level with
+	nothing left closes itself, or goes back to /start when it was opened from
+	there.
 
 	Args:
 		chatId: Chat ID
@@ -8986,6 +9134,9 @@ def refresh_multi_action_menu(chatId, messageId, container_names=None, succeeded
 		container_names: Names of the containers just acted upon, or None to
 			only repaint
 		succeeded: False when the action failed, so nothing is marked as done
+		pressed: The session as it was when the button was pressed. The same
+			message may show by now another action's list, or another host's,
+			where what was done is not theirs to mark
 	"""
 	# Serialised: two presses landing at once must not build their keyboards from
 	# interleaved state and repaint out of order
@@ -8998,6 +9149,8 @@ def refresh_multi_action_menu(chatId, messageId, container_names=None, succeeded
 		done = session["done"]
 		host_id = session["host"]
 
+		if pressed and (pressed["action"], pressed["host"]) != (action, host_id):
+			container_names = None
 		if container_names and succeeded:
 			done.update(container_names)
 			save_multi_action(chatId, messageId, action, session["level"], session["project"], done, host_id)
@@ -9025,114 +9178,22 @@ def refresh_multi_action_menu(chatId, messageId, container_names=None, succeeded
 		markup, message_key = result
 		edit_message_text(f"{host_label(host_id)}{get_text(message_key)}", chatId, messageId, reply_markup=markup)
 
-def build_back_to_level1_keyboard(action_type, chatId, messageId, exclude_own=True, marked_names=None, host_id=None):
+def build_back_to_level1_keyboard(action_type, chatId, messageId, marked_names=None, host_id=None):
 	"""
-	Generic function to build "backTo...Level1" keyboards.
+	The list of an action, painted again: coming back from a project, or after
+	acting on one of its containers.
 
 	Args:
-		action_type: Type of action ('Restart', 'Run', 'Stop', 'Delete', 'Exec', 'Logs', 'Logfile', 'Compose', 'CheckUpdate', 'Info', 'ChangeTag')
+		action_type: One of PICKER_ACTIONS
 		chatId: Chat ID for saving cache
 		messageId: Message ID for saving cache
-		exclude_own: Whether to leave the bot's own container out
 		marked_names: Optional set of container names already acted upon
 
 	Returns:
 		tuple: (markup, message_key) or None if no containers
 	"""
-	# Configuration map for each action type
-	action_config = {
-		'Restart': {
-			'no_containers_key': 'no_containers_to_restart',
-			'message_key': 'restart_a_container',
-			'exclude_bot': True,
-			'check_only_bot': True,
-			'filter_standalone_status': None,
-			'filter_projects_with_all_status': None
-		},
-		'Run': {
-			'no_containers_key': 'no_containers_to_start',
-			'message_key': 'start_a_container',
-			'exclude_bot': True,
-			'check_only_bot': True,
-			'filter_standalone_status': ['exited', 'stopped', 'paused', 'created'],
-			'filter_projects_with_all_status': ['running', 'restarting']
-		},
-		'Stop': {
-			'no_containers_key': 'no_containers_to_stop',
-			'message_key': 'stop_a_container',
-			'exclude_bot': True,
-			'check_only_bot': True,
-			'filter_standalone_status': ['running', 'restarting'],
-			'filter_projects_with_all_status': ['exited', 'stopped', 'paused', 'created']
-		},
-		'Delete': {
-			'no_containers_key': 'no_containers_to_delete',
-			'message_key': 'delete_container',
-			'exclude_bot': True,
-			'check_only_bot': True,
-			'filter_standalone_status': None,
-			'filter_projects_with_all_status': None
-		},
-		'Exec': {
-			'no_containers_key': 'no_containers_for_exec',
-			'message_key': 'exec_command_container',
-			'exclude_bot': True,
-			'check_only_bot': True,
-			'filter_standalone_status': ['running', 'restarting'],
-			'filter_projects_with_all_status': ['exited', 'paused', 'dead', 'created']
-		},
-		'Logs': {
-			'no_containers_key': 'no_containers_for_logs',
-			'message_key': 'logs_command_container',
-			'exclude_bot': False,
-			'check_only_bot': False,
-			'filter_standalone_status': None,
-			'filter_projects_with_all_status': None
-		},
-		'Logfile': {
-			'no_containers_key': 'no_containers_for_logs',
-			'message_key': 'show_logsfile',
-			'exclude_bot': False,
-			'check_only_bot': False,
-			'filter_standalone_status': None,
-			'filter_projects_with_all_status': None
-		},
-		'Compose': {
-			'no_containers_key': 'error_no_containers_available',
-			'message_key': 'show_compose',
-			'exclude_bot': False,
-			'check_only_bot': False,
-			'filter_standalone_status': None,
-			'filter_projects_with_all_status': None
-		},
-		'CheckUpdate': {
-			'no_containers_key': 'no_containers_for_checkupdate',
-			'message_key': 'checkupdate_command_container',
-			'exclude_bot': False,
-			'check_only_bot': False,
-			'filter_standalone_status': None,
-			'filter_projects_with_all_status': None
-		},
-		'Info': {
-			'no_containers_key': 'no_containers_for_info',
-			'message_key': 'info_command_container',
-			'exclude_bot': False,
-			'check_only_bot': False,
-			'filter_standalone_status': None,
-			'filter_projects_with_all_status': None
-		},
-		'ChangeTag': {
-			'no_containers_key': 'error_no_containers_available',
-			'message_key': 'change_tag_container',
-			'exclude_bot': False,
-			'check_only_bot': False,
-			'filter_standalone_status': None,
-			'filter_projects_with_all_status': None
-		}
-	}
-
-	config = action_config.get(action_type, {})
-	if not config:
+	spec = PICKER_ACTIONS.get(action_type)
+	if not spec:
 		return None
 
 	host_id = host_id or host_registry.local_host_id()
@@ -9147,25 +9208,14 @@ def build_back_to_level1_keyboard(action_type, chatId, messageId, exclude_own=Tr
 		disconnect_host(host_id)
 		raise host_registry.HostUnavailable(host_id, str(e))
 
-	# Check if no containers or only bot container
-	label = host_label(host_id)
-	if not containers:
-		send_message(message=f'{label}{get_text(config["no_containers_key"])}')
+	# None at all, or only the bot's
+	if not containers or spec.get("exclude_own") and not without_the_bot(host_id, containers)[0]:
+		send_message(message=f'{host_label(host_id)}{get_text(spec["empty_key"])}')
 		return None
 
-	if config['check_only_bot'] and all(
-			is_own_container(host_id, c.id, c.name) for c in containers):
-		send_message(message=f'{label}{get_text(config["no_containers_key"])}')
-		return None
-
-	# Build hierarchical keyboard
-	exclude_own_here = exclude_own and config['exclude_bot']
 	markup, standalone_containers = build_hierarchical_keyboard(
 		containers,
 		action_type,
-		exclude_own_here,
-		filter_standalone_status=config['filter_standalone_status'],
-		filter_projects_with_all_status=config['filter_projects_with_all_status'],
 		marked_names=marked_names,
 		host_id=host_id,
 		back_to_hosts=bool(read_cache_item(host_level_key(chatId, messageId))),
@@ -9178,22 +9228,19 @@ def build_back_to_level1_keyboard(action_type, chatId, messageId, exclude_own=Tr
 	if standalone_containers:
 		save_container_cache(chatId, messageId, standalone_containers, host_id)
 
-	return markup, config['message_key']
+	return markup, spec["prompt_key"]
 
-def build_compose_project_level2_keyboard(project_info, project_name, action_type, back_callback, filter_status=None, marked_names=None, host_id=None):
+def build_compose_project_level2_keyboard(project_info, project_name, action_type, back_callback, marked_names=None, host_id=None):
 	"""
 	Generic function to build Level 2 keyboard for Compose projects.
 
 	Args:
 		project_info: Project information object
 		project_name: Name of the project
-		action_type: Type of action ('restart', 'run', 'stop', 'delete', 'exec', 'logs', 'logfile', 'info', 'changetag', 'checkupdate', 'ports')
+		action_type: Type of action, as in PICKER_ACTIONS
 		back_callback: Callback data for the back button
-		filter_status: Optional list of statuses to keep (see PROJECT_LEVEL2_STATUS_FILTERS)
 		marked_names: Optional set of container names already acted upon in a
-			multi-action session; they show a check instead of their status emoji
-		back_to_hosts: Whether the list was reached by choosing a host, and
-			so offers going back to that choice
+			multi-action session; see acted_on
 
 	Returns:
 		InlineKeyboardMarkup: Configured keyboard
@@ -9203,38 +9250,34 @@ def build_compose_project_level2_keyboard(project_info, project_name, action_typ
 
 	# Action configuration map
 	action_config = {
-		'restart': {'icon': '🔄', 'button_key': 'button_restart_project', 'whole_callback': 'restartWholeProject', 'use_emoji': False},
-		'run': {'icon': '▶️', 'button_key': 'button_run_project', 'whole_callback': 'runWholeProject', 'use_emoji': False},
-		'stop': {'icon': '⏹️', 'button_key': 'button_stop_project', 'whole_callback': 'stopWholeProject', 'use_emoji': False},
-		'delete': {'icon': '🗑️', 'button_key': 'button_delete_project', 'whole_callback': 'confirmDeleteWholeProject', 'use_emoji': True, 'callback_prefix': 'confirmDelete'},
-		'exec': {'icon': '⚙️', 'button_key': None, 'whole_callback': None, 'use_emoji': True, 'callback_prefix': 'askCommand'},
-		'logs': {'icon': '📄', 'button_key': None, 'whole_callback': None, 'use_emoji': True},
-		'logfile': {'icon': '📁', 'button_key': None, 'whole_callback': None, 'use_emoji': True},
-		'info': {'icon': 'ℹ️', 'button_key': None, 'whole_callback': None, 'use_emoji': True},
-		'changetag': {'icon': '🏷️', 'button_key': None, 'whole_callback': None, 'use_emoji': True, 'callback_prefix': 'changeTagContainer'},
-		'checkupdate': {'icon': '🔄', 'button_key': 'button_check_project', 'whole_callback': 'checkUpdateWholeProject', 'use_emoji': True, 'callback_prefix': 'checkUpdate'},
-		'ports': {'icon': '🔌', 'button_key': None, 'whole_callback': None, 'use_emoji': True}
+		'restart': {'icon': '🔄', 'button_key': 'button_restart_project', 'whole_callback': 'restartWholeProject'},
+		'run': {'icon': '▶️', 'button_key': 'button_run_project', 'whole_callback': 'runWholeProject'},
+		'stop': {'icon': '⏹️', 'button_key': 'button_stop_project', 'whole_callback': 'stopWholeProject'},
+		'delete': {'icon': '🗑️', 'button_key': 'button_delete_project', 'whole_callback': 'confirmDeleteWholeProject', 'callback_prefix': 'confirmDelete'},
+		'exec': {'icon': '⚙️', 'button_key': None, 'whole_callback': None, 'callback_prefix': 'askCommand'},
+		'logs': {'icon': '📄', 'button_key': None, 'whole_callback': None},
+		'logfile': {'icon': '📁', 'button_key': None, 'whole_callback': None},
+		'info': {'icon': 'ℹ️', 'button_key': None, 'whole_callback': None},
+		'changetag': {'icon': '🏷️', 'button_key': None, 'whole_callback': None, 'callback_prefix': 'changeTagContainer'},
+		'checkupdate': {'icon': '🔄', 'button_key': 'button_check_project', 'whole_callback': 'checkUpdateWholeProject', 'callback_prefix': 'checkUpdate'},
+		'ports': {'icon': '🔌', 'button_key': None, 'whole_callback': None}
 	}
 
 	host_id = host_id or host_registry.local_host_id()
 	config = action_config.get(action_type.lower(), {})
 
 	# Add individual container buttons (sorted by status and service name)
-	for service_name in sort_project_services(project_info):
-		container = project_info.services[service_name]
-
-		# Filter by status if requested
-		if filter_status and container.status not in filter_status:
+	offered = offered_containers(action_type, host_id, project_info.containers)
+	for _shown, container in project_containers_in_order(project_info):
+		if container not in offered:
 			continue
 
 		# Determine status indicator
 		if action_type.lower() == 'checkupdate':
 			# Special case: use update emoji for checkupdate
 			status_indicator = get_update_emoji(container.name, host_id)
-		elif config.get('use_emoji', False):
-			status_indicator = get_status_emoji(container.status, container.name, container, host_id)
 		else:
-			status_indicator = "🟢" if container.status in ['running', 'restarting'] else "🔴"
+			status_indicator = get_status_emoji(container.status, container.name, container, host_id)
 
 		# Determine callback action based on action_type and container status
 		if config.get('callback_prefix'):
@@ -9243,7 +9286,7 @@ def build_compose_project_level2_keyboard(project_info, project_name, action_typ
 		elif action_type.lower() in ['delete', 'info', 'logs', 'logfile', 'ports']:
 			# These actions work regardless of status
 			callback_action = action_type.lower()
-		elif container.status in ['running', 'restarting']:
+		elif container.status in STATES_UP:
 			# For running containers, use the action type (restart/stop/exec)
 			callback_action = action_type.lower()
 		else:
@@ -9252,7 +9295,7 @@ def build_compose_project_level2_keyboard(project_info, project_name, action_typ
 
 		botones.append(
 			buttons.container_button(
-				"✅" if marked_names and container.name in marked_names else status_indicator,
+				"✅" if acted_on(action_type, container, marked_names) else status_indicator,
 				container.name, f"{callback_action}|{container_ref(host_id, container)}")
 		)
 
@@ -9463,12 +9506,11 @@ def forget_gone_container_settings(sections, now=None):
 			# Left, it would be taken up by the next container given that name,
 			# as forget_container explains for a delete from the bot.
 			store.forget_update_status(host_id, name)
-		if not is_muted():
-			# In pieces: a rebuilt host can leave a list too long for one.
-			for piece in split_for_telegram(get_text(
-					"container_settings_forgotten", CONTAINER_SETTINGS_GRACE_DAYS,
-					by_host([(host_id, container_line(name)) for host_id, name in forgotten]))):
-				send_message_to_notification_channel(message=piece)
+		# In pieces: a rebuilt host can leave a list too long for one.
+		for number, piece in enumerate(split_for_telegram(get_text(
+				"container_settings_forgotten", CONTAINER_SETTINGS_GRACE_DAYS,
+				by_host([(host_id, container_line(name)) for host_id, name in forgotten])))):
+			notify_or_keep(("settings forgotten", *forgotten[0], number), piece)
 	return forgotten
 
 def update_available(container, host_id=None):
@@ -9629,27 +9671,21 @@ def sort_containers_by_priority(containers, host_id=None):
 
 	return sorted(containers, key=sort_key)
 
-def sort_project_services(project_info):
+def project_containers_in_order(project_info):
 	"""
-	Sort project services with consistent priority:
-	1. Running/restarting containers (alphabetically by service name)
-	2. Stopped/paused/exited containers (alphabetically by service name)
+	A project's containers as its screens list them, as (name, container): the
+	ones up first, and by name.
 
-	Args:
-		project_info: ComposeProjectInfo object
-
-	Returns:
-		List of service names sorted by priority
+	The name is its service's, and the container's own where a service has
+	several: taken service by service, of three replicas only one was there,
+	and stopping it left no way to reach the others. A container the project
+	has without a service (Nextcloud AIO spawns some, with the project's label
+	alone) goes by its own too.
 	"""
-	def sort_key(service_name):
-		container = project_info.services[service_name]
-		# Priority 1: Running containers before stopped
-		is_running = 0 if container.status in ['running', 'restarting'] else 1
-		# Priority 2: Alphabetical by service name
-		name_lower = service_name.lower()
-		return (is_running, name_lower)
-
-	return sorted(project_info.get_service_names(), key=sort_key)
+	service = {container.id: (container.labels or {}).get('com.docker.compose.service') or container.name for container in project_info.containers}
+	replicas = list(service.values())
+	ordered = sorted(project_info.containers, key=lambda c: (c.status not in STATES_UP, service[c.id].lower(), c.name.lower()))
+	return [(service[c.id] if replicas.count(service[c.id]) == 1 else c.name, c) for c in ordered]
 
 def get_container_health_status(container):
 	"""Get the health status of a container. Returns 'healthy', 'unhealthy', 'starting', or None"""
@@ -9727,21 +9763,16 @@ def get_random_available_port(host_id=None):
 
 	Same rule as check_specific_port: a port free on the bot's machine says
 	nothing about the machine the user is looking at, so handing that number
-	back would be a wrong answer rather than a rough one.
+	back would be a wrong answer rather than a rough one. Raises
+	HostUnavailable when that host cannot say, which is not having none free.
 	"""
 	host_id = host_id or host_registry.local_host_id()
-	# Un botón vive en un mensaje y el mensaje sobrevive al host: pulsar uno
-	# viejo de una máquina ya quitada no puede reventar.
-	try:
-		owner = manager(host_id)
-	except host_registry.HostUnavailable as e:
-		debug(f"Cannot generate a port for {host_id}: {e.reason}")
-		return None
+	owner = manager(host_id)
 	try:
 		return port_manager.get_random_available_port(manager=owner)
 	except Exception as e:
 		warning(f"Could not generate a port on {host_id}: {e}")
-		return None
+		raise host_registry.HostUnavailable(host_id, e)
 
 def _port_sort_key(published):
 	"""Sorts ("8000-8010", "80/tcp") by 8000, and anything unreadable last."""
@@ -9872,13 +9903,13 @@ def check_specific_port(port_number, host_id=None):
 	try:
 		owner = manager(host_id)
 	except host_registry.HostUnavailable as e:
-		return False, get_text("host_unreachable", host_alias(host_id), html.escape(str(e.reason)))
+		return False, host_unusable(host_id, e.reason)
 	try:
 		is_available, message_key, container_name = port_manager.check_port_availability(
 			port_number, manager=owner)
 	except Exception as e:
 		warning(f"Could not check port {port_number} on {host_id}: {e}")
-		return False, get_text("host_unreachable", host_alias(host_id), html.escape(host_registry.plain_reason(e)))
+		return False, host_unusable(host_id, e)
 
 	if container_name:
 		return is_available, get_text(message_key, port_number, container_name)
@@ -10049,25 +10080,22 @@ def runs_latest_image(ref, name):
 	return True
 
 
-def project_info_or_none(host_id, project_name):
+def project_on(host_id, project_name):
 	"""
-	A host's project, or None when that host cannot answer right now.
+	A host's project, or None when it has none by that name.
 
-	Reading a project means listing containers, and a host has two ways of
+	Raises HostUnavailable when the host cannot say. A host has two ways of
 	failing at that: not giving a client at all, and giving one that fails on
-	the very next call — which is what a Docker mid-restart does. Both mean the
-	same thing to a caller, and neither should reach the person who pressed the
-	button as a stack trace.
+	the very next call —which is what a Docker mid-restart does—. Both mean the
+	same thing, and neither that the project does not exist, as was said.
 	"""
+	owner = manager(host_id)
 	try:
-		return manager(host_id).get_project_info(project_name)
-	except host_registry.HostUnavailable as e:
-		debug(f"Cannot reach {host_id} for project {project_name}: {e.reason}")
-		return None
+		return owner.get_project_info(project_name)
 	except Exception as e:
 		warning(f"Could not read project {project_name} on {host_alias(host_id)}: {e}")
 		disconnect_host(host_id)
-		return None
+		raise host_registry.HostUnavailable(host_id, e)
 
 
 # Telegram refuses a message over 4096 characters, counted after the markup is
@@ -10206,7 +10234,7 @@ def display_all_hosts(comando=""):
 		try:
 			containers = manager(host_id).list_containers(comando=comando)
 		except host_registry.HostUnavailable as e:
-			return get_text("list_host_unreachable", host_alias(host_id), html.escape(str(e.reason)))
+			return host_unusable(host_id, e.reason, "list_host_unreachable")
 		except Exception as e:
 			# A daemon can build a client and then fail the very next call —
 			# a Docker that is restarting does exactly that. Catching only
@@ -10214,7 +10242,7 @@ def display_all_hosts(comando=""):
 			# is: a single host, mid-restart.
 			warning(f"Could not list containers on {host_alias(host_id)}: {e}")
 			disconnect_host(host_id)
-			return get_text("list_host_unreachable", host_alias(host_id), html.escape(host_registry.plain_reason(e)))
+			return host_unusable(host_id, e, "list_host_unreachable")
 		return display_containers(containers, host_id)
 
 	sections = hosts_with_containers(comando)
@@ -10577,6 +10605,17 @@ def registry_update(client, host_id, container, image_with_tag, pulled):
 	return True, (running_version(host_id, container), available_version(remote_image, image_with_tag))
 
 
+def announce_own_update(ref, name, versions=None):
+	"""The message for the bot's own update, apart from the list: updating it recreates the bot halfway through."""
+	host_id = ref_host(ref)
+	markup = InlineKeyboardMarkup(row_width=1)
+	markup.add(InlineKeyboardButton(get_text("button_update"), callback_data=f"confirmUpdate|{ref}", style=buttons.BLUE))
+	sent = send_message(message=f'{get_text("available_update")}\n'
+						f'{by_host([(host_id, container_line(name, *(versions or store.update_versions(host_id, name) or ())))])}', reply_markup=markup)
+	if sent:
+		save_container_refs(sent.chat.id, sent.message_id, [(ref, name)])
+
+
 def send_update_list(pairs, header=None):
 	"""
 	The message listing several pending updates, with a button each to tick
@@ -10619,7 +10658,7 @@ def check_project_updates(project_name, host_id=None):
 	"""
 	host_id = host_id or host_registry.local_host_id()
 	project = html.escape(str(project_name))
-	project_info = project_info_or_none(host_id, project_name)
+	project_info = project_on(host_id, project_name)
 	if not project_info:
 		dead_end(f'{host_label(host_id)}{get_text("error_project_not_found", project)}')
 		return
@@ -10680,7 +10719,7 @@ def check_all_updates():
 				leave_message(loading.message_id, loading.chat.id)
 			if pending:
 				send_update_list(pending)
-			else:
+			elif not failed:
 				say_all_updated()
 			if failed:
 				send_message(message=failure_text("error_checking_project_updates", ", ".join(html.escape(name) for name in failed)))
@@ -11055,8 +11094,8 @@ def save_multi_action(chat_id, message_id, action, level=1, project=None, done=N
 	Stores the multi-action session attached to a /run, /stop or /restart menu.
 
 	While this session exists the menu message is kept alive after every press:
-	the action runs, the keyboard is rebuilt from the real Docker state and the
-	containers already acted upon are marked with a check.
+	the action runs and the keyboard is rebuilt from the real Docker state, with
+	what was already restarted marked with a check.
 
 	Args:
 		chat_id: Chat ID
@@ -11131,7 +11170,7 @@ def locate_container_on_host(host_id, container_name):
 		owner = manager(host_id)
 	except host_registry.HostUnavailable as e:
 		debug(f"Cannot reach host {host_id} to look up {container_name}: {e.reason}")
-		return None, str(e.reason)
+		return None, e.reason
 	try:
 		container = owner.container_named(container_name)
 	except Exception as e:
@@ -11156,7 +11195,7 @@ def name_by_reference(ref, drawn_at):
 		owner = manager_for(ref)
 	except host_registry.HostUnavailable as e:
 		debug(f"Cannot reach the host for {ref}: {e.reason}")
-		return None, str(e.reason)
+		return None, e.reason
 	try:
 		container = owner.client.containers.get(ref_id(ref))
 		created = _parse_docker_time((container.attrs or {}).get("Created"))
@@ -11282,6 +11321,7 @@ def generate_docker_compose(container):
 	(PATH, the image ENTRYPOINT, its LABELs...) are already filtered out there.
 	"""
 	config = extract_container_config(container)
+	name_shared_namespaces(container.client, config)
 	compose_text = ComposeGenerator(container.name, config).to_yaml()
 	# The bot's own token is the one secret the file does not need to carry:
 	# whoever recreates the bot from it has it in their .env already, and
@@ -11618,21 +11658,77 @@ def edit_message_reply_markup_sync(chat_id, message_id, reply_markup):
 		return message_queue.add_message(_edit_message_text_direct, chat_id, message_id, text, "html", reply_markup, wait_for_result=True)
 	return message_queue.add_message(_edit_message_reply_markup_direct, chat_id, message_id, reply_markup, wait_for_result=True)
 
+def self_update_running(client):
+	"""
+	Whether the updater is at work. One that ended and was left behind is
+	removed: with its name taken, no other could be started until the bot was
+	restarted.
+	"""
+	try:
+		updater = client.containers.get(UPDATER_CONTAINER_NAME)
+	except docker.errors.NotFound:
+		return False
+	if updater.status in STATES_UP:
+		return True
+	updater.remove(force=True)
+	return False
+
+
+# How often the bot looks at whether its updater has ended, and until when.
+UPDATER_LOOK_EVERY = 5
+UPDATER_LOOK_SECONDS = 3600
+
+def wait_for_updater(updater):
+	"""
+	Tells how the bot's own update went when the bot is still here to: then
+	the updater gave up before touching it, over an image it could not pull,
+	and nobody was told. When it goes through this bot is gone, and the one
+	that comes back does it.
+	"""
+	deadline = time.monotonic() + UPDATER_LOOK_SECONDS
+	while time.monotonic() < deadline:
+		time.sleep(UPDATER_LOOK_EVERY)
+		try:
+			updater.reload()
+		except docker.errors.NotFound:
+			return
+		except Exception as e:
+			debug(f"Could not look at the updater: {e}")
+			continue
+		if updater.status not in STATES_UP:
+			delete_updater()
+			return
+
+
 def delete_updater():
+	"""
+	Removes what is left of the bot's own update, if there was one, and says
+	how it went, which its exit code tells: brought back after an update that
+	failed, the bot said it had been updated.
+	"""
 	container_id = get_container_id_by_name(UPDATER_CONTAINER_NAME)
 	if container_id:
 		container = local_manager().client.containers.get(container_id)
+		updated = True
 		try:
 			updater_image = container.image.id
+			# It finishes what it is doing before it stops.
 			stop_container(container)
+			container.reload()
+			updated = (container.attrs.get("State") or {}).get("ExitCode") not in (1, 2)
+			why = None if updated else log_excerpt(container.logs(tail=EVENT_LOG_LINES).decode("utf-8", errors="replace"))
 			container.remove()
-			local_manager().client.images.remove(updater_image)
 			previous = store.state_get("self_update_from")
 			store.state_set("self_update_from", None)
-			send_message(message=update_result_text(host_registry.local_host_id(), own_container_name(),
-													previous, VERSION if previous else None))
+			result = update_result_text(host_registry.local_host_id(), own_container_name(),
+										previous if updated else None, VERSION if updated and previous else None, ok=updated)
+			with sounding(not updated):
+				send_message(message=f"{result}\n{folded(get_text('container_last_logs'), why)}" if why else result)
+			local_manager().client.images.remove(updater_image)
 		except Exception as e:
 			error(f"Could not delete container {UPDATER_CONTAINER_NAME}. Error: [{e}]")
+		if not updated:
+			return
 		# What every other update does once it is through, and the bot that
 		# updated itself went down before it could.
 		try:
@@ -12044,7 +12140,6 @@ def main():
 	threading.Thread(target=_heartbeat_loop, name="heartbeat", daemon=True).start()
 
 	# One event stream per host, kept in step with what is configured.
-	event_monitors = EventMonitorSupervisor()
 	event_monitors.start()
 	# The update daemon always starts. It consults the check_updates setting on
 	# every pass, so switching checks back on from /settings takes effect without

@@ -77,6 +77,7 @@ class Chat:
 	def __enter__(self):
 		# Its messages are numbered from the start in every test.
 		dcb._left_messages.clear()
+		dcb._unsaid.clear()
 		self._original = {name: getattr(dcb, name) for name in self.PATCHED}
 		dcb.send_message = self._send
 		dcb.delete_message = lambda message_id, chat_id=None, left=None: self.deleted.append(message_id)
@@ -1474,23 +1475,31 @@ def test_the_user_hears_when_a_host_whose_tasks_were_skipped_is_back():
 	Checked every minute: a daily task would say so a day late. Said here
 	unless HostAvailability announced the outage, which then announces the
 	return too: a remote host back within its two minutes was never said by
-	either, after the task's notice promised it would be.
+	either, after the task's notice promised it would be. And asked, not worked
+	out from when the task noticed: down for longer, it was said twice.
 	"""
 	_clear()
 	original = host_registry.status_snapshot
-	long_ago = time.monotonic() - dcb.HostAvailability.DOWN_AFTER_SECONDS - 1
-	with Fleet(hosts=tb.HOST_FIXTURE + [{"id": "h_pi", "alias": "pi", "url": "tcp://pi:2375"}]), Chat() as chat:
+	just_now = time.monotonic()
+	availability = dcb.event_monitors.availability
+	with Fleet(hosts=tb.HOST_FIXTURE + [{"id": "h_pi", "alias": "pi", "url": "tcp://pi:2375"},
+			{"id": "h_mini", "alias": "mini", "url": "tcp://mini:2375"}]), Chat() as chat:
 		scheduler = schedules.Scheduler()
-		scheduler._down_hosts = {"h_local": long_ago, "h_nas": long_ago, "h_pi": time.monotonic()}
+		# One announced as down, and another that it has already said is back.
+		availability._announced["h_nas"] = time.time()
+		availability._came_back.update(h_mini=just_now + 1, h_pi=just_now - 3600)
+		scheduler._down_hosts = {"h_local": just_now, "h_nas": just_now, "h_pi": just_now, "h_mini": just_now}
 		try:
 			host_registry.status_snapshot = lambda entries=None, **kw: {e["id"]: (False, "down") for e in entries}
 			scheduler._tick(datetime(2026, 10, 2, 3, 0))
-			assert chat.notices == [] and set(scheduler._down_hosts) == {"h_local", "h_nas", "h_pi"}
+			assert chat.notices == [] and set(scheduler._down_hosts) == {"h_local", "h_nas", "h_pi", "h_mini"}
 			host_registry.status_snapshot = lambda entries=None, **kw: {e["id"]: (True, "") for e in entries}
 			scheduler._tick(datetime(2026, 10, 2, 3, 1))
 			scheduler._tick(datetime(2026, 10, 2, 3, 2))
 		finally:
 			host_registry.status_snapshot = original
+			availability._announced.clear()
+			availability._came_back.clear()
 		assert sorted(chat.notices) == sorted(text("schedule_host_back", alias) for alias in ("casa", "pi")), chat.notices
 		assert scheduler._down_hosts == {}
 
@@ -1512,3 +1521,172 @@ def test_the_spring_clock_change_does_not_skip_the_lost_hour():
 	scheduler._last_minute = dt.datetime(2026, 1, 10, 1, 59)
 	assert scheduler._minutes_due(dt.datetime(2026, 1, 10, 3, 0)) == [dt.datetime(2026, 1, 10, 3, 0)], \
 		"una hora de verdad sigue siendo un hueco que no se repite"
+
+
+# ============================================================================
+# WHAT NOBODY WOULD NOTICE
+# ============================================================================
+
+def _muted(minutes=10):
+	store.state_set("mute_until", time.time() + minutes * 60)
+
+
+def _unmuted():
+	store.state_set("mute_until", 0)
+	dcb.say_what_was_kept()
+
+
+def test_a_notice_said_once_waits_for_the_mute_to_end():
+	"""
+	A task without its container is said once and then skipped in silence: with
+	the first time inside a mute, it was never said.
+	"""
+	_clear()
+	task = _task(name="Reinicio")
+	owner = MagicMock(host_id="h_local")
+	owner.container_named.return_value = None
+	original = dcb.manager
+	dcb.manager = lambda host_id=None: owner
+	missing = text("schedule_skipped_container_missing", "Reinicio", "nginx")
+	try:
+		with Chat() as chat:
+			scheduler = schedules.Scheduler()
+			_muted()
+			scheduler.run_task(task)
+			scheduler.run_task(task)
+			assert chat.notices == []
+			_unmuted()
+			assert chat.notices == [missing], chat.notices
+			_unmuted()
+			assert chat.notices == [missing], "una sola vez"
+			# Gone and back while muted: neither is news.
+			scheduler._missing.clear()
+			_muted()
+			scheduler.run_task(task)
+			owner.container_named.return_value = tb._container("nginx", "running")
+			assert scheduler._container(task)
+			_unmuted()
+			assert chat.notices == [missing], chat.notices
+	finally:
+		dcb.manager = original
+		store.state_set("mute_until", 0)
+		dcb._unsaid.clear()
+		_clear()
+
+
+def test_a_command_cut_by_a_restart_does_not_read_as_running():
+	"""It showed ⏳ until the next run, which can be a week away."""
+	_clear()
+	cut, fine = _task(name="copia"), _task(name="otra")
+	try:
+		schedules.record_run(cut["id"], "running")
+		schedules.record_run(fine["id"], "ok")
+		at = schedules.last_run_at(cut)
+		schedules.close_interrupted_runs()
+		assert schedules.last_run_text(cut).endswith(f"❌ {text('schedule_reason_interrupted')}"), schedules.last_run_text(cut)
+		assert schedules.last_run_at(cut) == at and "✅" in schedules.last_run_text(fine)
+	finally:
+		_clear()
+
+
+def test_a_restart_within_the_minute_does_not_run_a_task_twice():
+	_clear()
+	task = _task(cron="0 3 * * *")
+	ran = []
+	original = schedules.Scheduler.run_task
+	schedules.Scheduler.run_task = lambda self, task, pressed=False: ran.append(task["name"])
+	due = datetime(2026, 10, 2, 3, 0)
+	try:
+		with Chat():
+			for at, expected in ((due.timestamp() + 5, 0), (due.timestamp() - 86400, 1), (due.timestamp() + 3600, 1)):
+				ran.clear()
+				store.state_set("schedule_runs", {str(task["id"]): {"at": at, "outcome": "ok"}})
+				scheduler = schedules.Scheduler()
+				scheduler._tick(due.replace(second=40))
+				assert len(ran) == expected, (at, ran)
+	finally:
+		schedules.Scheduler.run_task = original
+		_clear()
+
+
+def test_a_paused_host_is_not_asked_if_it_is_back():
+	"""It was, every minute, and its tasks were said to run again: paused, they do not."""
+	tb._with_hosts([tb.HOST_FIXTURE[0], dict(tb.HOST_FIXTURE[1], paused=True)], unreachable=())
+	asked = []
+	original = host_registry.status_snapshot
+	host_registry.status_snapshot = lambda entries=None, **kw: asked.extend(entry["id"] for entry in entries) or {entry["id"]: (True, "") for entry in entries}
+	try:
+		with Chat() as chat:
+			scheduler = schedules.Scheduler()
+			scheduler._down_hosts = {"h_nas": time.monotonic()}
+			scheduler._check_down_hosts()
+			assert asked == [] and chat.notices == [] and scheduler._down_hosts == {}, (asked, chat.notices)
+	finally:
+		host_registry.status_snapshot = original
+		tb._restore_hosts()
+
+
+def test_run_now_asks_a_host_that_was_down():
+	"""It said it was not answering for up to a minute after it was back."""
+	_clear()
+	task = _task()
+	original = dcb.restart, dcb.manager
+	owner = MagicMock(host_id="h_local")
+	owner.container_named.return_value = tb._container("nginx", "running")
+	dcb.restart, dcb.manager = (lambda *a, **kw: None), lambda host_id=None: owner
+	try:
+		with Chat():
+			scheduler = schedules.Scheduler()
+			scheduler._down_hosts = {"h_local": time.monotonic()}
+			assert scheduler.run_task(task) == "skipped"
+			assert scheduler.run_task(task, pressed=True) == "ok"
+	finally:
+		dcb.restart, dcb.manager = original
+		_clear()
+
+
+def test_a_prune_run_now_answers_where_it_was_asked():
+	"""From a private chat, its result went to the group."""
+	_clear()
+	task = _task(action="prune", prune_type="images", container=None, show_output=True)
+	seen, done = [], threading.Event()
+	owner = MagicMock(host_id="h_local")
+	owner.prune_images.side_effect = lambda: seen.append(dcb.reply_target()) or done.set() or ("nada", "", False)
+	original = dcb.manager
+	dcb.manager = lambda host_id=None: owner
+	try:
+		with Chat():
+			scheduler = schedules.Scheduler()
+			for target in ((ADMIN, None), None):
+				done.clear()
+				if target:
+					dcb.set_reply_context(*target)
+				scheduler.run_task(task, pressed=bool(target))
+				dcb.clear_reply_context()
+				assert done.wait(5)
+			assert seen == [(ADMIN, None), None], seen
+			deadline = time.time() + 5
+			while schedules.last_run_text(task) is None or "⏳" in schedules.last_run_text(task):
+				assert time.time() < deadline
+				time.sleep(0.01)
+	finally:
+		dcb.manager = original
+		_clear()
+
+
+def test_ending_a_mute_is_what_says_what_was_kept():
+	"""However it ends: by hand, by its own timer, or found over when the bot starts."""
+	try:
+		for ends in (lambda: dcb.unmute(), lambda: (store.state_set("mute_until", time.time() - 1), dcb.check_mute())):
+			with Chat() as chat:
+				dcb.mute(5)
+				dcb.notify_or_keep("algo", "ha pasado algo")
+				assert chat.notices == []
+				ends()
+				deadline = time.time() + 5
+				while not chat.notices and time.time() < deadline:
+					time.sleep(0.01)
+				assert chat.notices == ["ha pasado algo"], chat.notices
+	finally:
+		dcb.unmute()
+

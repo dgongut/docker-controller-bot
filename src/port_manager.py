@@ -30,6 +30,23 @@ def _host_port_range(host_port) -> Tuple[int, int]:
     return start, end
 
 
+def published_ports(container) -> List[Tuple[str, str, str]]:
+    """
+    What a container publishes, as (host address, port on the host, port
+    inside with its protocol): ("0.0.0.0", "8080", "80/tcp").
+
+    What it has while it is up, which is the only place that says the port
+    Docker chose for a `-p 80` or a `-P`; otherwise what it was created to
+    ask for, where those have no number yet and are left out.
+    """
+    attrs = container.attrs or {}
+    having = {inside: bound for inside, bound in ((attrs.get('NetworkSettings') or {}).get('Ports') or {}).items() if bound}
+    asking = (attrs.get('HostConfig') or {}).get('PortBindings') or {}
+    return [(binding.get('HostIp') or '', str(binding['HostPort']), inside if '/' in inside else f"{inside}/tcp")
+            for inside, bound in (having or asking).items()
+            for binding in bound or [] if binding.get('HostPort')]
+
+
 class PortManager:
     """Manages port operations for Docker containers"""
     
@@ -88,48 +105,18 @@ class PortManager:
 
     def _bound_port_ranges(self, container) -> List[Tuple[int, int]]:
         """
-        The host ports a container's PortBindings hold, as (first, last).
+        The host ports a container holds, as (first, last).
 
         A binding that does not read as a port is skipped on its own. Skipping
         the container instead, as it used to be, hid every other port it had.
         """
         ranges = []
-        port_bindings = container.attrs.get('HostConfig', {}).get('PortBindings') or {}
-        for host_bindings in port_bindings.values():
-            for host_binding in host_bindings or []:
-                host_port = host_binding.get('HostPort', '')
-                if not host_port:
-                    continue
-                try:
-                    ranges.append(_host_port_range(host_port))
-                except ValueError:
-                    continue
+        for _address, host_port, _inside in published_ports(container):
+            try:
+                ranges.append(_host_port_range(host_port))
+            except ValueError:
+                continue
         return ranges
-    
-    def _get_bridge_network_ports(self, container) -> List[Tuple[str, str]]:
-        """
-        Get port bindings from a container with bridge/default network
-        
-        Args:
-            container: Docker container object
-            
-        Returns:
-            List of (port on the host, port inside with its protocol), as
-            [("8080", "80/tcp")]
-        """
-        published = []
-        
-        port_bindings = container.attrs.get('HostConfig', {}).get('PortBindings', {})
-        if port_bindings:
-            for container_port, host_bindings in port_bindings.items():
-                if host_bindings:
-                    for host_binding in host_bindings:
-                        host_port = host_binding.get('HostPort', '')
-                        if host_port:
-                            inside = container_port if '/' in container_port else f"{container_port}/tcp"
-                            published.append((host_port, inside))
-        
-        return published
     
     def get_container_ports(self, container) -> Tuple[List[Tuple[str, str]], bool]:
         """
@@ -149,8 +136,23 @@ class PortManager:
             # bound on the host. Skip enumeration and just signal host mode.
             return ([], True)
         else:
-            ports = self._get_bridge_network_ports(container)
-            return (ports, False)
+            return ([(port, inside) for _address, port, inside in published_ports(container)], False)
+
+    def _listening_on_host(self, container, port_number: int) -> Optional[str]:
+        """
+        Whether something listens on a port, asked from a container on the
+        host's network, which sees every port of the machine: "its own" when
+        it is one of its processes, "other" when it is anybody else's, such as
+        the ssh of the host, and None when nobody does or it cannot tell.
+
+        Both commands name the process, and only the ones the container can
+        see: its own.
+        """
+        for command, own_process in (("ss -tulnp", b"pid="), ("netstat -tulnp", b"/")):
+            result = container.exec_run(["sh", "-c", f"{command} 2>/dev/null | grep ':{port_number} '"], demux=False)
+            if result.exit_code == 0 and result.output:
+                return "its own" if own_process in result.output else "other"
+        return None
 
     def check_port_availability(self, port_number: int, manager=None) -> Tuple[bool, str, Optional[str]]:
         """
@@ -175,6 +177,9 @@ class PortManager:
         # port nowhere else.
         containers = (manager or self.default_manager()).list_containers(inspect=True)
 
+        # Whether one on the host's network has seen it taken by something else.
+        taken_on_host = False
+
         # The ones that publish it first. One on the host's network sees every
         # port of the machine as its own, and was named for what another
         # container had published.
@@ -187,17 +192,12 @@ class PortManager:
                     # For host network containers, check ports by executing commands inside
                     if container.status in ['running', 'restarting']:
                         try:
-                            # Try ss first
-                            result = container.exec_run(f"sh -c 'ss -tuln | grep \":{port_number} \"'", demux=False)
-                            if result.exit_code == 0 and result.output:
-                                return (False, "ports_used_by_container", container.name)
-
-                            # If ss failed, try netstat
-                            result = container.exec_run(f"sh -c 'netstat -tuln | grep \":{port_number} \"'", demux=False)
-                            if result.exit_code == 0 and result.output:
-                                return (False, "ports_used_by_container", container.name)
+                            listening = self._listening_on_host(container, port_number)
                         except Exception:
-                            pass
+                            listening = None
+                        if listening == "its own":
+                            return (False, "ports_used_by_container", container.name)
+                        taken_on_host = taken_on_host or listening is not None
                     continue
 
                 # For bridge/default network, check PortBindings
@@ -206,6 +206,9 @@ class PortManager:
                         return (False, "ports_used_by_container", container.name)
             except Exception:
                 continue
+
+        if taken_on_host:
+            return (False, "ports_used_on_host", None)
 
         # No container has it. On another machine that is all there is to go
         # on: what else is listening there cannot be asked from here.

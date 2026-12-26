@@ -10,6 +10,8 @@ import queue
 import time
 from threading import Thread
 
+import requests
+
 from logger import debug, error, warning
 
 
@@ -99,6 +101,11 @@ def _is_ambiguous(error_message):
 	return "read timed out" in error_message.lower()
 
 
+def _never_left(exception):
+	"""Whether it failed for want of a connection: the router restarting, the DNS down."""
+	return isinstance(exception, requests.exceptions.ConnectionError) and not _is_ambiguous(str(exception))
+
+
 class MessageQueue:
 	def __init__(self, delay_between_messages=0.5, max_retries=3):
 		self.queue = queue.Queue()
@@ -138,8 +145,8 @@ class MessageQueue:
 
 		try:
 			attempt = 0
-			# Lo esperado por los 429 que dijeron cuánto: ver
-			# RATE_LIMIT_BUDGET_SECONDS.
+			# Lo esperado por los 429 que dijeron cuánto, o a que vuelva la
+			# conexión: ver RATE_LIMIT_BUDGET_SECONDS.
 			waited = 0
 			while True:
 				try:
@@ -189,6 +196,16 @@ class MessageQueue:
 							time.sleep(wait_time)
 							attempt += 1
 							continue
+					elif _never_left(e) and waited + min(attempt + 1, 10) <= RATE_LIMIT_BUDGET_SECONDS:
+						# Sin conexión no ha fallado el mensaje: con los cinco
+						# intentos de siempre, diez segundos en total, lo que
+						# pasaba mientras se reiniciaba el router se perdía.
+						attempt += 1
+						wait_time = min(attempt, 10)
+						debug(f"No connection to Telegram, retrying in {wait_time}s...")
+						time.sleep(wait_time)
+						waited += wait_time
+						continue
 					elif attempt < self.max_retries - 1:
 						wait_time = 1 * (attempt + 1)
 						debug(f"Error sending message (attempt {attempt + 1}/{self.max_retries}). Retrying in {wait_time}s...")

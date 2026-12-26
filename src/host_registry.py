@@ -70,19 +70,40 @@ SLOW_TIMEOUT_SECONDS = 600
 UPDATE_TIMEOUT_SECONDS = 300
 
 
-class NoAnswer(str):
+class OwnReason(str):
 	"""
-	The reason status_snapshot gives a host that did not answer in time.
+	Why a host cannot be used, when it is the bot who says so and not Docker.
 
-	A string, so logs and every caller read it as before, but one the
-	interface can recognise: it is the bot's own wording, not Docker's, and
-	so the one reason it can say in the user's language.
+	A string, so logs and every caller read it as any other, but one the
+	interface can recognise and say in the user's language: `key` is its text
+	there and `values` what goes in it.
 	"""
+
+	key, values = None, ()
+
+
+class NoAnswer(OwnReason):
+	"""The reason status_snapshot gives a host that did not answer in time."""
+
+	key = "host_no_answer"
 
 	def __new__(cls, seconds):
 		reason = super().__new__(cls, f"no answer in {seconds}s")
 		reason.seconds = seconds
+		reason.values = (seconds,)
 		return reason
+
+
+class NotInUse(OwnReason):
+	"""That of a host the bot does not go to: paused, or no longer configured. Nothing is wrong with it."""
+
+
+class Paused(NotInUse):
+	key = "host_paused"
+
+
+class Removed(NotInUse):
+	key = "host_removed"
 
 
 class HostRejected(Exception):
@@ -116,7 +137,7 @@ class HostUnavailable(Exception):
 		# Whole in the log, and in a few words for whoever is told.
 		super().__init__(f"Host {host_id} is unavailable: {reason}")
 		self.host_id = host_id
-		self.reason = reason if isinstance(reason, NoAnswer) else plain_reason(reason)
+		self.reason = reason if isinstance(reason, OwnReason) else plain_reason(reason)
 
 
 _lock = threading.RLock()
@@ -800,11 +821,15 @@ def client(host_id):
 	A live client for `host_id`, building and caching it on first use.
 
 	Raises HostUnavailable when the host cannot be reached, so a caller that
-	iterates over hosts can skip the ones that are down.
+	iterates over hosts can skip the ones that are down. A paused one is not
+	gone to by anybody: no list has it, but the buttons of a message sent
+	before it was paused went on acting on it.
 	"""
 	entry = host(host_id)
 	if entry is None:
-		raise HostUnavailable(host_id, "not configured")
+		raise HostUnavailable(host_id, Removed("not configured"))
+	if entry.get("paused"):
+		raise HostUnavailable(host_id, Paused("paused"))
 	return _cached_client(_clients, entry, announce=True)
 
 
@@ -831,7 +856,7 @@ def probe_client(host_id):
 	"""
 	entry = host(host_id)
 	if entry is None:
-		raise HostUnavailable(host_id, "not configured")
+		raise HostUnavailable(host_id, Removed("not configured"))
 	return _cached_client(_probe_clients, entry, timeout=PROBE_TIMEOUT_SECONDS)
 
 
@@ -848,7 +873,7 @@ def slow_client(host_id):
 	"""
 	entry = host(host_id)
 	if entry is None:
-		raise HostUnavailable(host_id, "not configured")
+		raise HostUnavailable(host_id, Removed("not configured"))
 	return _cached_client(_slow_clients, entry, timeout=SLOW_TIMEOUT_SECONDS)
 
 
@@ -861,7 +886,7 @@ def update_client(host_id):
 	"""
 	entry = host(host_id)
 	if entry is None:
-		raise HostUnavailable(host_id, "not configured")
+		raise HostUnavailable(host_id, Removed("not configured"))
 	return _cached_client(_update_clients, entry, timeout=UPDATE_TIMEOUT_SECONDS)
 
 

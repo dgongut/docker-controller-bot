@@ -88,13 +88,18 @@ EVENT_LOG_MAX_CHARS = 1500
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
+def plain_log(text):
+	"""What a process printed, without the codes that colour it in a terminal: in a message they are only noise."""
+	return _ANSI_ESCAPE.sub("", str(text or ""))
+
+
 def log_excerpt(text):
 	"""
 	A block of log lines for a message: colours stripped, long lines cut, the
 	whole kept to the end that matters — the error is last — and escaped.
 	None when nothing is left.
 	"""
-	lines = [_ANSI_ESCAPE.sub("", line).rstrip() for line in str(text or "").splitlines()]
+	lines = [line.rstrip() for line in plain_log(text).splitlines()]
 	lines = [line if len(line) <= 300 else line[:300] + "…" for line in lines if line.strip()]
 	if not lines:
 		return None
@@ -179,7 +184,9 @@ def telegram_tail(text, limit):
 			break
 		start -= 1
 	tail = text[start:]
-	if start > 0 and text[start - 1] != "\n" and "\n" in tail:
+	# Not counting the one it ends with: cut there, nothing was left of a last
+	# line that did not fit whole.
+	if start > 0 and text[start - 1] != "\n" and "\n" in tail.rstrip("\n"):
 		tail = tail[tail.index("\n") + 1:]
 	return tail
 
@@ -414,8 +421,8 @@ def render_container_info(info):
 	if info.get("own"):
 		emoji = "👑"
 	state = f"<b>{get_text(key)}</b>"
-	if info.get("since"):
-		state += " · " + time_ago(now - info["since_seconds"], get_text("info_ago", human_duration(info["since_seconds"])))
+	if info.get("since_at"):
+		state += " · " + time_ago(info["since_at"], get_text("info_ago", human_duration(now - info["since_at"])))
 	parts = [title(f"{emoji} {e(info['name'])}"),
 				_join([f"🖥️ <b>{e(info['host'])}</b>" if info.get("host") else "", state])]
 	if status not in ("running", "paused", "restarting", "created"):
@@ -533,9 +540,9 @@ def render_container_info(info):
 		parts.append(folded(f"⏰ {get_text('info_schedule')}", bullets(f"{e(name)} · {describe_cron(cron) or _code(cron)}" for name, cron in info["schedules"])))
 
 	last_check = ""
-	if info.get("update_mode") != "ignore" and info.get("last_check_seconds") is not None:
-		seconds = info["last_check_seconds"]
-		last_check = f"🕐 {get_text('info_last_check')}: {time_ago(now - seconds, get_text('info_ago', human_duration(seconds)))}"
+	if info.get("update_mode") != "ignore" and info.get("last_check_at") is not None:
+		at = info["last_check_at"]
+		last_check = f"🕐 {get_text('info_last_check')}: {time_ago(at, get_text('info_ago', human_duration(now - at)))}"
 	parts.append(footer("<br>".join(filter(None, (
 		_join([f"🆔 {_code(info['short_id'])}", get_text('info_container_created', e(info['created'])) if info.get("created") else ""]), last_check)))))
 	return "\n".join(parts)

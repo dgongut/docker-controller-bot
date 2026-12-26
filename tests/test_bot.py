@@ -1930,6 +1930,41 @@ def test_the_queue_gives_up_on_what_telegram_will_refuse_again():
 		queue.shutdown()
 
 
+def test_the_queue_waits_for_the_connection_to_come_back():
+	"""
+	Five attempts were ten seconds: whatever happened while the router
+	restarted was lost, with only a line in the log. Not one that may have
+	been delivered already.
+	"""
+	import message_queue as mq
+	import requests
+
+	slept, calls = [], []
+	original = mq.time.sleep
+	queue = mq.MessageQueue(delay_between_messages=0)
+
+	def fails(until, error):
+		def call():
+			calls.append(1)
+			if sum(slept) < until:
+				raise error
+			return "sent"
+		return call
+	try:
+		mq.time.sleep = slept.append
+		down = requests.exceptions.ConnectionError("Failed to establish a new connection: [Errno 111] Connection refused")
+		run = lambda func, idempotent: queue._execute_message({"func": func, "args": (), "kwargs": {}, "idempotent": idempotent})
+		assert run(fails(60, down), False) == "sent" and 60 <= sum(slept) <= 75, slept
+		slept.clear(); calls.clear()
+		assert run(fails(10_000, down), False) is None
+		assert mq.RATE_LIMIT_BUDGET_SECONDS - 10 <= sum(slept) <= mq.RATE_LIMIT_BUDGET_SECONDS + 15, slept
+		slept.clear(); calls.clear()
+		assert run(fails(60, requests.exceptions.ConnectionError("Read timed out.")), False) is None and len(calls) == 1
+	finally:
+		mq.time.sleep = original
+		queue.shutdown()
+
+
 def test_the_queue_gives_up_on_any_request_telegram_rejects():
 	"""
 	A user who never opened a chat with the bot answers 403 for good, and so
@@ -2895,6 +2930,8 @@ def test_every_button_survives_the_host_being_down():
 	finally:
 		docker.DockerClient = original_sdk
 		undo(); restore()
+	# Saying which host it is counts as an answer: the dispatcher tells it.
+	broken = [(name, e) for name, e in broken if not isinstance(e, dcb.host_registry.HostUnavailable)]
 	assert not broken, "callbacks que revientan con el host caído:\n" + "\n".join(
 		f"  {name}: {type(e).__name__}: {e}" for name, e in broken)
 
@@ -3045,11 +3082,17 @@ def test_the_ports_screen_asks_about_the_host_you_are_looking_at():
 def test_a_port_question_about_a_host_that_is_gone_says_so():
 	"""
 	A button lives on a message and the message outlives the host: pressing an
-	old one after removing that machine used to raise.
+	old one after removing that machine used to raise. Later it said that no
+	port was free, and named the host by its internal id.
 	"""
-	assert dcb.get_random_available_port("h_vanished") is None
-	available, message = dcb.check_specific_port(8080, "h_vanished")
-	assert available is False and message, message
+	try:
+		dcb.get_random_available_port("h_vanished")
+		raise AssertionError("no hay host al que preguntar")
+	except dcb.host_registry.HostUnavailable as e:
+		message = dcb.host_unusable(e.host_id, e.reason)
+	assert message == dcb.get_text("host_not_in_use", dcb.get_text("host_unknown"), dcb.get_text("host_removed")), message
+	available, answer = dcb.check_specific_port(8080, "h_vanished")
+	assert available is False and answer == message, answer
 
 
 def _capture_updateall():
@@ -3348,8 +3391,8 @@ def test_repainting_rebuilds_from_the_session_host():
 		labels = harness.keyboard_labels(captured["markup"])
 		assert any("tautulli" in l for l in labels), labels
 		assert not any("nginx" in l for l in labels), f"salieron los del host local: {labels}"
-		# Y el que se acaba de parar queda marcado como hecho.
-		assert any("plex" in l for l in labels), labels
+		# Y uno que sigue en marcha tras pararlo no dice que está hecho.
+		assert "🟢 plex" in labels, labels
 	finally:
 		dcb.DockerManager.list_containers = original
 		dcb.edit_message_text = original_edit
@@ -3578,9 +3621,6 @@ def test_a_project_action_runs_on_the_project_host():
 		asked.clear()
 		dcb.delete_compose_project("media", "h_nas")
 		assert asked == ["h_nas"], asked
-		asked.clear()
-		dcb.get_project_container_names("media", "h_nas")
-		assert asked == ["h_nas"], asked
 	finally:
 		dcb.DockerManager.get_project_info = original
 		dcb.send_message = original_send
@@ -3722,15 +3762,6 @@ def test_a_typed_name_is_searched_with_the_menus_deadline():
 		release.set()
 		dcb.hosts_with_containers = original_sweep
 		dcb.DockerManager.list_containers, dcb.disconnect_host = original
-		_restore_hosts()
-
-
-def test_a_project_on_an_unreachable_host_gives_no_names():
-	"""Rather than raising into whatever was iterating over them."""
-	_with_hosts(HOST_FIXTURE)
-	try:
-		assert dcb.get_project_container_names("media", "h_nas") == []
-	finally:
 		_restore_hosts()
 
 
@@ -4001,7 +4032,7 @@ def test_the_offer_goes_under_one_update_by_hand_only():
 def _info(**overrides):
 	info = {"name": "plex", "host": None, "own": False, "status": "running", "health": "healthy", "restarts": 0,
 			"short_id": "4f2a91c3d7e8", "created": "2026-09-28 10:00", "image": "lscr.io/linuxserver/plex:latest",
-			"since": "2026-10-02 09:14", "since_seconds": 3 * 86400 + 60, "version": "1.43.4.10903-e5521bd8c-ls326",
+			"since_at": time.time() - 3 * 86400 - 60, "version": "1.43.4.10903-e5521bd8c-ls326",
 			"image_created": "2026-09-28", "image_size": "405.1MiB", "image_digest": "7a94fbb0a7e8",
 			"release_notes_url": None, "registry_url": None, "registry_name": None,
 			"has_update": False, "update_versions": (None, None), "update_mode": None, "update_mode_label": None,
@@ -4025,7 +4056,7 @@ def test_info_says_why_it_stopped_and_what_it_is_tied_to():
 		restart_policy="on-failure:3", network_of="gluetun", memory_limit=512 * 1024 * 1024, privileged=True,
 		compose_project="descargas", compose_service="qbittorrent", depends_on=["gluetun"], dependents=[],
 		mounts=[("/srv/<qbit>", "/config", False), ("/mnt/downloads", "/downloads", True)],
-		schedules=[("Reinicio <nocturno>", "0 4 * * *")], last_check_seconds=40 * 60, host="Trappist"))
+		schedules=[("Reinicio <nocturno>", "0 4 * * *")], last_check_at=time.time() - 40 * 60, host="Trappist"))
 	assert i18n.get_text("info_oom") in text and "137 (SIGKILL)" in text, text
 	assert i18n.get_text("info_uses_network_of") + ": <code>gluetun</code>" in text, text
 	assert f"<td>RAM</td><td>{i18n.get_text('info_limit')}: 512.0 MiB</td>" in text and i18n.get_text("info_privileged") in text, text
@@ -4037,7 +4068,7 @@ def test_info_says_why_it_stopped_and_what_it_is_tied_to():
 
 def test_info_cuts_long_lists_and_names_durations_in_the_singular_too():
 	text = formatting.render_container_info(_info(mounts=[(f"/v{i}", f"/m{i}", False) for i in range(12)],
-													since_seconds=86400 + 5))
+													since_at=time.time() - 86400 - 5))
 	assert text.count("<td><code>/m") == formatting.INFO_LIST_LIMIT, text
 	assert i18n.get_text("info_more", 4) in text, text
 	assert i18n.get_text("info_day", 1) in text, text
@@ -5329,7 +5360,7 @@ def test_an_update_batch_ends_in_one_summary_naming_what_failed():
 		assert len(edited) == 2, edited
 		assert deleted == [1]
 		summary = sent[-1]
-		assert summary.startswith(i18n.get_text("updated_batch", 2, 3)), summary
+		assert summary.startswith(dcb.with_failures(i18n.get_text("updated_batch", 2, 3))) and "✅" not in summary, summary
 		assert i18n.get_text("updated_batch_failed") in summary, summary
 		ok_part, failed_part = summary.split(i18n.get_text("updated_batch_failed"))
 		assert "<b>nginx</b>" in ok_part and "<b>sonarr</b>" in ok_part and "plex" not in ok_part, summary
@@ -5357,7 +5388,7 @@ def test_a_batch_accounts_for_what_was_up_to_date_or_gone():
 		dcb.update_containers(_targets("nginx", "plex"),
 			up_to_date=[("h_local", "sonarr")], missing=[("h_local", "radarr")])
 		assert [c[0] for c in calls] == ["nginx", "plex"], calls
-		assert sent[-1] == (i18n.get_text("updated_batch", 2, 4) + "\n" + _named("nginx", "plex")
+		assert sent[-1] == (dcb.with_failures(i18n.get_text("updated_batch", 2, 4)) + "\n" + _named("nginx", "plex")
 			+ i18n.get_text("updated_batch_failed") + "\n" + _named("radarr")
 			+ i18n.get_text("updated_batch_up_to_date") + "\n" + _named("sonarr")), sent[-1]
 
@@ -5596,8 +5627,8 @@ def test_an_update_holds_its_events_only_while_it_runs():
 		ref = dcb.make_ref("h_local", "abcde")
 		ok, _ = dcb.perform_container_update(ref, "nginx", send_fn=lambda msg: None, hold_events=True)
 		assert ok
-		assert seen == [(True, True)], seen
-		assert dcb.container_events_held("h_local", "nginx"), "la gracia no se aplicó"
+		assert seen == [("updating", "updating")], seen
+		assert dcb.container_events_held("h_local", "nginx") == "settling", "la gracia no se aplicó"
 
 		dcb.HELD_EVENTS_GRACE_SECONDS = 0
 		dcb.release_container_events("h_local", ["nginx", "nginx_old"])
@@ -5607,7 +5638,7 @@ def test_an_update_holds_its_events_only_while_it_runs():
 		# Without the flag nothing is held at all.
 		seen.clear()
 		dcb.perform_container_update(ref, "nginx", send_fn=lambda msg: None)
-		assert seen == [(False, False)], seen
+		assert seen == [(None, None)], seen
 	finally:
 		dcb.manager = original_manager
 		dcb.HELD_EVENTS_GRACE_SECONDS = grace
@@ -5685,7 +5716,9 @@ def test_confirming_finds_a_container_recreated_since_the_list_was_sent():
 	"""
 	The list keeps IDs. Updated from outside the bot, a container comes back
 	with another one, and was reported as not existing. Looked up by name,
-	it is found, and said to be up to date; only what is really gone fails.
+	it is found; only what is really gone fails. Whether it has anything left
+	to update is told by its image, in update_containers: told here by what
+	the checks had noted, with those off everything was already up to date.
 	"""
 	pairs = [[dcb.make_ref("h_local", "aaaaa"), "plex"], [dcb.make_ref("h_local", "bbbbb"), "sonarr"],
 				[dcb.make_ref("h_local", "ccccc"), "radarr"]]
@@ -5697,12 +5730,12 @@ def test_confirming_finds_a_container_recreated_since_the_list_was_sent():
 	dcb.update_containers = lambda targets, **kw: batches.append((targets, kw))
 	dcb.find_container = lambda ref: (MagicMock(host_id="h_local"), live[ref]) if ref in live else (None, None)
 	dcb.find_container_id_on_host = lambda host_id, name: "zzzzz" if name == "sonarr" else None
-	dcb.update_available = lambda container, host_id: container is plex
+	dcb.update_available = lambda container, host_id: False
 	try:
 		dcb.save_update_data(7, 70, pairs, {ref for ref, _ in pairs})
 		callbacks.cb_updateSelected(_update_ctx("updateSelected", 7, 71, originalMessageId="70"))
-		assert batches == [([(pairs[0][0], "plex")],
-			{"up_to_date": [("h_local", "sonarr")], "missing": [("h_local", "radarr")]})], batches
+		assert batches == [([(pairs[0][0], "plex"), (dcb.make_ref("h_local", "zzzzz"), "sonarr")],
+			{"missing": [("h_local", "radarr")]})], batches
 	finally:
 		(dcb.update_containers, dcb.find_container, dcb.find_container_id_on_host, dcb.update_available) = original
 		dcb.clear_update_data(7, 70)
@@ -5726,8 +5759,8 @@ def test_confirming_does_not_update_another_container_that_shares_the_id_prefix(
 	dcb.find_container = lambda r: (MagicMock(host_id="h_local"), live[r]) if r in live else (None, None)
 	dcb.update_available = lambda container, host_id: True
 	try:
-		for recreated, expected in ((False, ([], {"up_to_date": [], "missing": [("h_local", "plex")]})),
-									(True, ([(dcb.make_ref("h_local", "beef0"), "plex")], {"up_to_date": [], "missing": []}))):
+		for recreated, expected in ((False, ([], {"missing": [("h_local", "plex")]})),
+									(True, ([(dcb.make_ref("h_local", "beef0"), "plex")], {"missing": []}))):
 			batches.clear()
 			dcb.find_container_id_on_host = lambda host_id, name: "beef0" if recreated and name == "plex" else None
 			dcb.save_update_data(8, 80, [[ref, "plex"]], {ref})
@@ -7157,10 +7190,7 @@ def test_a_whole_project_is_checked_for_updates_and_answered_once():
 	for fake in (web, api, db, ignored, broken):
 		fake.listed = False
 		fake.image.id = f"sha256:local-{fake.attrs['Config']['Image']}"
-	project = types.SimpleNamespace(
-		containers=[web, api, db, ignored, broken],
-		services={fake.name: fake for fake in (web, api, db, ignored, broken)})
-	project.get_service_names = lambda: list(project.services)
+	project = types.SimpleNamespace(containers=[web, api, db, ignored, broken])
 	owner = dcb.manager("h_local")
 	pulls = []
 	remote = {"nginx:1": "sha256:new-nginx", "postgres:17": "sha256:local-postgres:17"}
@@ -7192,12 +7222,12 @@ def test_a_whole_project_is_checked_for_updates_and_answered_once():
 	status = lambda fake: dcb.read_container_update_status(fake.attrs["Config"]["Image"], fake.name, "h_local")
 	try:
 		callbacks_ = harness.keyboard_callbacks(dcb.build_compose_project_level2_keyboard(
-			project, "media", "checkupdate", "backToCheckUpdateLevel1", host_id="h_local"))
+			project, "media", "CheckUpdate", "backToCheckUpdateLevel1", host_id="h_local"))
 		whole = [data for data in callbacks_ if data.startswith("checkUpdateWholeProject|")]
 		assert len(whole) == 1, callbacks_
 		# On a row of its own, with going back and closing under it.
 		rows = [[button.callback_data for button in row] for row in dcb.build_compose_project_level2_keyboard(
-			project, "media", "checkupdate", "backToCheckUpdateLevel1", host_id="h_local").keyboard]
+			project, "media", "CheckUpdate", "backToCheckUpdateLevel1", host_id="h_local").keyboard]
 		assert rows[-2:] == [whole, ["backToCheckUpdateLevel1", "cerrar"]], rows
 		assert "media" in dcb.resolve_project_hash(whole[0].split("|")[1])
 		assert callback_registry.get("checkUpdateWholeProject").project_arg
@@ -7241,7 +7271,7 @@ def test_a_whole_project_is_checked_for_updates_and_answered_once():
 		# With the checks off the list could update nothing: no button.
 		store.set("bot.check_updates", False)
 		callbacks_ = harness.keyboard_callbacks(dcb.build_compose_project_level2_keyboard(
-			project, "media", "checkupdate", "backToCheckUpdateLevel1", host_id="h_local"))
+			project, "media", "CheckUpdate", "backToCheckUpdateLevel1", host_id="h_local"))
 		assert not [data for data in callbacks_ if data.startswith("checkUpdateWholeProject|")], callbacks_
 		assert callbacks_[-2:] == ["backToCheckUpdateLevel1", "cerrar"], callbacks_
 	finally:
@@ -7262,16 +7292,17 @@ def test_every_project_menu_offers_back_and_close_under_its_own_button():
 	the row under it is the navigation, as in /settings.
 	"""
 	_with_hosts([HOST_FIXTURE[0]], unreachable=())
-	web, db = _container("web", "running"), _container("db", "exited")
-	project = types.SimpleNamespace(containers=[web, db], services={"web": web, "db": db})
-	project.get_service_names = lambda: list(project.services)
+	web, db, one_up, one_down = (_container(name, status) for name, status in (
+		("web", "running"), ("db", "exited"), ("one_up", "running"), ("one_down", "exited")))
+	project = types.SimpleNamespace(containers=[web, db, one_up, one_down])
 	was_checking = store.get("bot.check_updates")
 	store.set("bot.check_updates", True)
 	whole = {"restart": "restartWholeProject", "run": "runWholeProject", "stop": "stopWholeProject",
 			 "delete": "confirmDeleteWholeProject", "info": "showProjectInfo", "checkupdate": "checkUpdateWholeProject"}
 	try:
-		for action in ("restart", "run", "stop", "delete", "exec", "logs", "logfile", "info", "changetag", "checkupdate", "ports"):
-			markup = dcb.build_compose_project_level2_keyboard(project, "media", action, "volver", host_id="h_local")
+		for name in callbacks.PROJECT_NAVIGATION_ACTIONS:
+			action = name.lower()
+			markup = dcb.build_compose_project_level2_keyboard(project, "media", name, "volver", host_id="h_local")
 			rows = [[button.callback_data for button in row] for row in markup.keyboard]
 			assert rows[-1] == ["volver", "cerrar"], (action, rows)
 			if action in whole:
@@ -7280,9 +7311,9 @@ def test_every_project_menu_offers_back_and_close_under_its_own_button():
 				assert not any("WholeProject" in data for row in rows for data in row), (action, rows)
 			# The project's own button is nothing left to do: with every
 			# container acted on, the menu goes back to the list.
-			assert dcb.count_actionable_buttons(markup) == 2, (action, rows)
-		emptied = dcb.build_compose_project_level2_keyboard(project, "media", "stop", "volver",
-															filter_status=["paused"], host_id="h_local")
+			assert dcb.count_actionable_buttons(markup) == (2 if action in ("run", "stop", "exec") else 4), (action, rows)
+		project.containers = [db, one_down]
+		emptied = dcb.build_compose_project_level2_keyboard(project, "media", "Stop", "volver", host_id="h_local")
 		assert len(emptied.keyboard) == 2 and dcb.count_actionable_buttons(emptied) == 0, emptied.keyboard
 	finally:
 		store.set("bot.check_updates", was_checking)
@@ -7294,6 +7325,7 @@ def test_checking_one_container_always_answers():
 	/checkupdate on a container, on the comparison the other checks use. A pull
 	the daemon cut halfway took the "downloading" line away and answered
 	nothing; now whatever the check fails on says the image could not be pulled.
+	What was known stays: forgotten, the next check announced it as new.
 	"""
 	_with_hosts([HOST_FIXTURE[0]], unreachable=())
 	web = _container("web", "running", image="nginx:1")
@@ -7340,7 +7372,7 @@ def test_checking_one_container_always_answers():
 			owner.force_check_update("abc")
 			assert deleted == [1], deleted
 			assert [kw["message"] for kw in sent[1:]] == [i18n.get_text("error_pulling_image", "nginx:1")], sent
-			assert status() is None
+			assert status() is True
 	finally:
 		(dcb.send_message, dcb.delete_message, dcb.pull_image, dcb.same_running_manifest,
 			dcb.running_version, dcb.available_version, dcb.save_container_cache) = original
@@ -7884,9 +7916,9 @@ def test_the_first_check_is_remembered_once_it_has_written_something():
 
 
 def test_info_shows_the_last_check_only_while_the_container_is_checked():
-	checked = formatting.render_container_info(_info(last_check_seconds=600))
+	checked = formatting.render_container_info(_info(last_check_at=time.time() - 600))
 	assert i18n.get_text("info_last_check") in checked, checked
-	ignored = formatting.render_container_info(_info(last_check_seconds=600, update_mode="ignore"))
+	ignored = formatting.render_container_info(_info(last_check_at=time.time() - 600, update_mode="ignore"))
 	assert i18n.get_text("info_last_check") not in ignored, ignored
 
 
@@ -8225,7 +8257,7 @@ def test_what_info_gathered_draws_the_same_after_being_kept():
 	"""It goes through the cache as JSON: tuples come back as lists."""
 	info = _info(has_update=True, update_versions=("1.0", "2.0"), schedules=[("noche", "0 4 * * *")],
 				 networks=[("bridge", "172.17.0.2")], ports=["8080 → 80/tcp"], mounts=[("data", "/data", True)],
-				 last_check_seconds=600, stats={"cpu": 1.5, "memory": 1024, "memory_limit": 4096})
+				 last_check_at=time.time() - 600, stats={"cpu": 1.5, "memory": 1024, "memory_limit": 4096})
 	kept = json.loads(json.dumps(info))
 	assert formatting.render_container_info(kept) == formatting.render_container_info(info)
 
@@ -8406,7 +8438,7 @@ def test_a_repainted_info_says_the_versions_and_last_check_there_are_now():
 	dcb.edit_message_text = lambda text, chat_id, message_id, reply_markup=None, **kw: edited.append(text)
 	dcb.answer_callback_quietly = lambda *a, **kw: None
 	try:
-		dcb.write_cache_item(dcb._info_key(1, 2), _info(last_check_seconds=99999))
+		dcb.write_cache_item(dcb._info_key(1, 2), _info(last_check_at=time.time() - 99999))
 		dcb.save_container_update_status("plex:latest", "plex", True, "h_local", ("1.0", "2.0"))
 		dcb.repaint_info("q", 1, 2, dcb.make_ref("h_local", "abc12"), found=(dcb.manager("h_local"), plex))
 		assert "2.0" in edited[-1] and i18n.get_text("info_update_available") in edited[-1], edited[-1]
@@ -8689,10 +8721,23 @@ def test_unraid_is_told_about_an_update_once_it_went_through():
 	saved = {name: getattr(dcb, name) for name in stubs}
 	for name, stub in stubs.items():
 		setattr(dcb, name, stub)
+	updater = local.client.containers.get.return_value
 	try:
+		updater.attrs = {"State": {"ExitCode": 0}}
 		dcb.delete_updater()
 		assert told == [(local, local.client.containers.get.return_value)], told
 		assert local.client.containers.get.call_args.args == ("docker-controller-bot",)
+
+		# Brought back after one that failed, it said it had been updated.
+		told.clear()
+		said = []
+		dcb.send_message = lambda message=None, **kw: said.append(message)
+		updater.logs.return_value = b"Could not pull the image\n"
+		for code, ok in ((0, True), (1, False)):
+			updater.attrs = {"State": {"ExitCode": code}}
+			dcb.delete_updater()
+			assert said[-1].startswith(i18n.get_text("updated_one" if ok else "updated_one_failed")), said
+			assert ("Could not pull the image" in said[-1]) != ok and len(told) == 1, (said, told)
 	finally:
 		for name, value in saved.items():
 			setattr(dcb, name, value)
@@ -8958,9 +9003,9 @@ def test_inside_a_compose_project_there_is_always_back_and_close():
 	import callbacks
 	edits = []
 	project = MagicMock(containers=[], services={})
-	original = (dcb.edit_message_text, dcb.project_info_or_none, dcb.manager, dcb.save_container_cache)
+	original = (dcb.edit_message_text, dcb.project_on, dcb.manager, dcb.save_container_cache)
 	dcb.edit_message_text = lambda text, chat_id, message_id, reply_markup=None, **_: edits.append(reply_markup)
-	dcb.project_info_or_none = lambda host_id, name: project
+	dcb.project_on = lambda host_id, name: project
 	dcb.manager = lambda host_id: MagicMock(get_project_info_formatted=lambda name: "info")
 	dcb.save_container_cache = lambda *a, **k: None
 	try:
@@ -8973,7 +9018,7 @@ def test_inside_a_compose_project_there_is_always_back_and_close():
 		spec, args = dcb.callback_registry.parse(back)
 		assert spec.keeps_message and len(back.encode()) <= 64
 	finally:
-		dcb.edit_message_text, dcb.project_info_or_none, dcb.manager, dcb.save_container_cache = original
+		dcb.edit_message_text, dcb.project_on, dcb.manager, dcb.save_container_cache = original
 
 
 def test_back_from_a_task_of_schedule_goes_one_screen_at_a_time():
@@ -9108,4 +9153,60 @@ def test_a_schedule_question_remembers_where_it_was_opened_from():
 		schedules.forget_state(77)
 		dcb.clear_reply_context()
 		dcb.message_queue.add_message = original
+
+
+def test_an_updater_that_gave_up_is_told_and_does_not_block_the_next():
+	"""It failed before touching the bot, over an image it could not pull: nothing was said, and its name was taken until a restart."""
+	import docker
+	updater = MagicMock(status="exited")
+	client = MagicMock()
+	client.containers.get.return_value = updater
+	assert dcb.self_update_running(client) is False and updater.remove.called
+	updater.status = "running"
+	assert dcb.self_update_running(client) is True
+	client.containers.get.side_effect = docker.errors.NotFound("no")
+	assert dcb.self_update_running(client) is False
+
+	finished = []
+	original = dcb.delete_updater, dcb.UPDATER_LOOK_EVERY
+	dcb.delete_updater, dcb.UPDATER_LOOK_EVERY = (lambda: finished.append(1)), 0
+	states = iter(["running", RuntimeError("busy"), "running", "exited"])
+
+	def reload():
+		state = next(states)
+		if isinstance(state, Exception):
+			raise state
+		updater.status = state
+	updater.reload = reload
+	try:
+		dcb.wait_for_updater(updater)
+		assert finished == [1], finished
+	finally:
+		dcb.delete_updater, dcb.UPDATER_LOOK_EVERY = original
+
+
+def test_an_automatic_update_that_fails_is_left_to_be_done_by_hand():
+	"""It was in no list, though every pass tried it again. And one that was only created is as stopped as one that ended."""
+	_with_hosts([HOST_FIXTURE[0]], unreachable=())
+	web, new = _container("web", "running", image="nginx:1"), _container("nuevo", "created", image="nginx:1")
+	for fake in (web, new):
+		fake.listed = False
+	checked = []
+	original = dcb.registry_update
+	dcb.registry_update = lambda client, host_id, container, image, pulled: checked.append(container.name) or (True, ("1", "2"))
+	store.set_container_update_mode("h_local", "web", "auto")
+	was = store.get("bot.check_update_stopped_containers")
+	store.set("bot.check_update_stopped_containers", False)
+	try:
+		monitor = dcb.DockerUpdateMonitor()
+		found, new_ones = monitor._check_host({"id": "h_local"}, dcb.manager("h_local"), False, [web, new])
+		assert checked == ["web"] and found == [] and not new_ones, (checked, found)
+		assert [target[2] for target in monitor._auto_targets] == ["web"]
+		assert dcb.read_container_update_status("nginx:1", "web", "h_local") is True
+	finally:
+		dcb.registry_update = original
+		store.set("bot.check_update_stopped_containers", was)
+		store.forget_host_containers("h_local")
+		dcb.save_container_update_status("nginx:1", "web", None, "h_local")
+		_restore_hosts()
 

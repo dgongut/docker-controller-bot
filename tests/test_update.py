@@ -599,7 +599,7 @@ def test_an_update_in_progress_is_claimed_and_then_released():
 	def locked(*args, **kwargs):
 		# While this one runs, a second update of the same container is refused.
 		seen.append(docker_update.perform_update(None, container, {}, "plex", None, None,
-			lambda *a: None, lambda *a: None, None, None, 5, None))
+			lambda *a: None, lambda *a: None, lambda key, *a: (key, *a), None, 5, None))
 		return "ok"
 
 	docker_update._perform_update_locked = locked
@@ -607,7 +607,7 @@ def test_an_update_in_progress_is_claimed_and_then_released():
 		result = docker_update.perform_update(None, container, {}, "plex", None, None,
 			lambda *a: None, lambda *a: None, None, None, 5, None)
 		assert result == "ok", result
-		assert "already being updated" in seen[0], seen
+		assert seen == [("error_update_running", "plex")], seen
 		assert docker_update._updating == set(), docker_update._updating
 	finally:
 		docker_update._perform_update_locked = original
@@ -1083,3 +1083,31 @@ def test_the_old_image_is_handed_over_rather_than_deleted_when_asked():
 	handed = []
 	_update(engine, original, remove_image_func=handed.append)
 	assert handed == [], "se entregó la imagen que el original sigue usando"
+
+
+def test_an_image_is_lent_its_tag_and_the_tag_given_back():
+	from unittest.mock import MagicMock
+	import docker
+
+	def client_with(named):
+		client = MagicMock()
+		if named is None:
+			client.images.get.side_effect = docker.errors.ImageNotFound("no")
+		else:
+			client.images.get.return_value.id = named
+		return client, client.api.tag
+	client, tag = client_with("sha256:new")
+	try:
+		with docker_update.image_kept(client, "nas:5000/app:1.0", "sha256:old"):
+			assert [call.args for call in tag.call_args_list] == [("sha256:old", "nas:5000/app", "1.0")]
+			raise RuntimeError("create failed")
+	except RuntimeError:
+		pass
+	assert tag.call_args_list[-1].args == ("sha256:new", "nas:5000/app", "1.0") and tag.call_count == 2, "también si falla"
+	for reference, named, moves in (("nginx", "sha256:old", []), ("nginx@sha256:abc", "sha256:new", []),
+									("sha256:old", "sha256:old", []), ("nginx", None, [("sha256:old", "nginx", "latest")])):
+		client, tag = client_with(named)
+		with docker_update.image_kept(client, reference, "sha256:old"):
+			pass
+		assert [call.args for call in tag.call_args_list] == moves, (reference, tag.call_args_list)
+

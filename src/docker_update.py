@@ -7,10 +7,13 @@ while preserving all configuration, mounts, networks, and resources.
 import docker
 import docker.types
 import docker.errors
+import contextlib
 import copy
 import re
 import time
 import threading
+
+import container_listing
 
 # The containers being updated right now, so the same one is never updated
 # twice at once. A set that empties as updates finish, rather than a lock per
@@ -61,6 +64,33 @@ def stop_container(container):
 	adds the wait to the request timeout itself.
 	"""
 	container.stop(timeout=stop_grace(container))
+	container_listing.note_stopped(container.id)
+
+
+def name_shared_namespaces(client, config):
+	"""
+	Has a container that uses another's network, processes or IPC name it
+	rather than give its id: the id goes when that one is recreated, and a
+	compose written with it no longer came up. One that is gone stays as it is.
+	"""
+	for key in ("network_mode", "pid_mode", "ipc_mode"):
+		mode = str(config.get(key) or "")
+		if mode.startswith("container:"):
+			try:
+				config[key] = f"container:{client.containers.get(mode.split(':', 1)[1]).name}"
+			except Exception:
+				continue
+
+
+def remove_container(container):
+	"""
+	Deletes a container, stopping it first as it asks to be. Deleting one that
+	runs kills it on the spot: a project's database went that way, with its
+	volume in use.
+	"""
+	if container.status in ("running", "restarting", "paused"):
+		stop_container(container)
+	container.remove(force=True)
 
 
 def _get_list(data, key, default=None):
@@ -338,6 +368,11 @@ def _strip_old_image_defaults(config, container_attrs, container):
 		config['entrypoint'] = None
 		if _normalize_command(config['command']) == _normalize_command(image_config.get('Cmd')):
 			config['command'] = None
+	elif not _normalize_command(config['entrypoint']):
+		# Taken away from the image's, with `--entrypoint ""`. Docker keeps no
+		# trace of it but its absence, and created without one it would
+		# inherit it: an empty one is what says there is none.
+		config['entrypoint'] = [""]
 
 	# Env: drop variables that came verbatim from the old image (PATH,
 	# version pins, etc.). Variables the user overrode have a different
@@ -638,7 +673,44 @@ def _connect_extra_networks(client, new_container, config, debug_func, error_fun
 HOST_CONFIG_PASSTHROUGH = ('DeviceRequests', 'Annotations')
 
 
-def _create_container(client, stop_timeout, exposed_ports, image, host_config_extra=None, **kwargs):
+# A tag moved for a moment is seen by whatever creates a container meanwhile.
+_borrowed_tag = threading.Lock()
+
+
+@contextlib.contextmanager
+def image_kept(client, reference, image_id):
+	"""
+	While inside, `reference` names the image `image_id`; after, the one it did.
+
+	For creating a container again on the very image it runs. By its tag, it
+	came up on whatever the tag names by now —the update check pulls the new
+	image onto it—: updating only a VPN moved the apps behind it to another
+	version too, with nobody told. And not by the image's id, which the
+	container would then give as what it was made from, and be checked for no
+	update ever again.
+	"""
+	if "@" in reference or reference.startswith("sha256:"):
+		# Not a tag: it names what it always did.
+		yield
+		return
+	repository, tag = docker.utils.parse_repository_tag(reference)
+	with _borrowed_tag:
+		try:
+			named = client.images.get(reference).id
+		except docker.errors.ImageNotFound:
+			named = None
+		if named == image_id:
+			yield
+			return
+		client.api.tag(image_id, repository, tag or "latest")
+		try:
+			yield
+		finally:
+			if named:
+				client.api.tag(named, repository, tag or "latest")
+
+
+def _create_container(client, stop_timeout, exposed_ports, image, host_config_extra=None, on_image=None, **kwargs):
 	"""
 	containers.create(), plus what it has no argument for.
 
@@ -655,7 +727,13 @@ def _create_container(client, stop_timeout, exposed_ports, image, host_config_ex
 	from the fields it knows, and that one is not among them, so the new
 	container went back to probing every `interval` while it started up and
 	took that much longer to be healthy.
+
+	`on_image` is the id of the image to create it on, whatever `image` names
+	by now: see image_kept.
 	"""
+	if on_image:
+		with image_kept(client, image, on_image):
+			return _create_container(client, stop_timeout, exposed_ports, image, host_config_extra, **kwargs)
 	healthcheck = kwargs.get('healthcheck')
 	raw_healthcheck = healthcheck if isinstance(healthcheck, dict) and healthcheck.get('StartInterval') else None
 	if not stop_timeout and not exposed_ports and not host_config_extra and raw_healthcheck is None:
@@ -1200,10 +1278,8 @@ def perform_update(client, container, config, container_name, message, edit_mess
 	"""
 	# Claim this container to prevent concurrent updates
 	if not _start_updating(container.id):
-		error_msg = f"Container {container_name} is already being updated. Please wait."
-		debug_func(f"[UPDATE_START] ❌ {error_msg}")
-		error_func(error_msg)
-		return error_msg
+		error_func(f"[UPDATE_START] ❌ {container_name} is already being updated")
+		return get_text_func("error_update_running", container_name)
 
 	try:
 		return _perform_update_locked(client, container, config, container_name, message, edit_message_func,
@@ -1378,6 +1454,8 @@ def _perform_update_locked(client, container, config, container_name, message, e
 				config.get('exposed_ports'),
 				config['image'],
 				host_config_extra=config.get('host_config_extra'),
+				# Recreated in place, it stays on the image it has.
+				on_image=container.image.id if skip_pull else None,
 				platform=config.get('platform'),
 				name=container_name,
 				command=config['command'] if config['command'] else None,

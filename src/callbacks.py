@@ -43,8 +43,10 @@ from i18n import get_text
 )
 def cb_run(ctx):
 	result = core.run(ctx.containerId, ctx.containerName)
+	if result is not None:
+		core.allow_again(ctx.call)
 	if ctx.multiAction:
-		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, [ctx.containerName], succeeded=result is None)
+		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, [ctx.containerName], succeeded=result is None, pressed=ctx.multiAction)
 
 @callback(
 	name='stop',
@@ -53,8 +55,10 @@ def cb_run(ctx):
 )
 def cb_stop(ctx):
 	result = core.stop(ctx.containerId, ctx.containerName)
+	if result is not None:
+		core.allow_again(ctx.call)
 	if ctx.multiAction:
-		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, [ctx.containerName], succeeded=result is None)
+		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, [ctx.containerName], succeeded=result is None, pressed=ctx.multiAction)
 
 @callback(
 	name='restart',
@@ -63,8 +67,10 @@ def cb_stop(ctx):
 )
 def cb_restart(ctx):
 	result = core.restart(ctx.containerId, ctx.containerName)
+	if result is not None:
+		core.allow_again(ctx.call)
 	if ctx.multiAction:
-		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, [ctx.containerName], succeeded=result is None)
+		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, [ctx.containerName], succeeded=result is None, pressed=ctx.multiAction)
 
 @callback(
 	name='logs',
@@ -115,11 +121,9 @@ def cb_infoBack(ctx):
 	"""Back from a container's /info to the list it was picked from."""
 	core.send_picker("Info")
 
-@callback(name="act", params=("value", "containerId"), keeps_message=True)
+@callback(name="act", params=("value", "containerId"), keeps_message=True, once=True)
 def cb_act(ctx):
 	"""Starts, stops or restarts a container from its /info, or from the notice that it failed."""
-	if ctx.repeated:
-		return
 	core.act_from_message(ctx.chatId, ctx.messageId, ctx.value, ctx.containerId, ctx.containerName)
 
 @callback(name="infoLogs", params=("containerId",))
@@ -127,11 +131,10 @@ def cb_infoLogs(ctx):
 	"""The log of a container from its /info, which is where its Back returns."""
 	core.logs(ctx.containerId, ctx.containerName, back=f"info|{ctx.containerId}")
 
-@callback(name="noticeLogs", params=("containerId",), keeps_message=True)
+@callback(name="noticeLogs", params=("containerId",), keeps_message=True, once=True)
 def cb_noticeLogs(ctx):
 	"""The log of a container from the notice that it failed, which stays: it says when it did."""
-	if not ctx.repeated:
-		core.logs(ctx.containerId, ctx.containerName)
+	core.logs(ctx.containerId, ctx.containerName)
 
 @callback(
 	name='infoSetUpdates',
@@ -279,13 +282,11 @@ def cb_exec(ctx):
 		core.error(f"Command cache not found for ID: {ctx.commandId}")
 		core.dead_end(get_text("error_invalid_selection"), back=None)
 
-@callback(name=core.PREVIOUS_SCREEN, keeps_message=True)
+# Once: already back nothing is kept any more, and closing would take away the
+# screen just restored.
+@callback(name=core.PREVIOUS_SCREEN, keeps_message=True, once=True)
 def cb_previousScreen(ctx):
 	"""Back from a question to the screen it was asked on, or out when that is no longer known."""
-	if ctx.repeated:
-		# Already back: nothing is kept any more, and closing would take away
-		# the screen just restored.
-		return
 	if not core.render_previous_screen(ctx.chatId, ctx.messageId):
 		core.delete_message(ctx.messageId, ctx.chatId)
 
@@ -498,7 +499,7 @@ def cb_updateSelected(ctx):
 	# nothing left to update used to be dropped before the batch, with at most
 	# a loose "does not exist" naming an ID, and the count left it out.
 	names = {entry[0]: entry[1] for entry in containers}
-	targets, up_to_date, missing = [], [], []
+	targets, missing = [], []
 	for ref in core.selected_in_order(containers, selected):
 		# Each selection carries its own host: an /updateall list can span
 		# machines, so they cannot all be looked up on the local one.
@@ -507,11 +508,12 @@ def cb_updateSelected(ctx):
 		if container is None:
 			core.debug(f"Container {ref} ({name}) not found")
 			missing.append((host_id, name))
-		elif core.update_available(container, host_id):
-			targets.append((core.container_ref(host_id, container), container.name))
 		else:
-			up_to_date.append((host_id, container.name))
-	core.update_containers(targets, up_to_date=up_to_date, missing=missing)
+			targets.append((core.container_ref(host_id, container), container.name))
+	# Which of them have nothing left to update is told there, by their image.
+	# Not here by what the checks last noted: with those turned off, it said
+	# that everything just listed was already up to date.
+	core.update_containers(targets, missing=missing)
 
 @callback(
 	name='restartWholeProject',
@@ -520,12 +522,9 @@ def cb_updateSelected(ctx):
 	multi_action=True,
 )
 def cb_restartWholeProject(ctx):
-	project_name = ctx.containerName
-	# Captured before acting so every service can be marked as done
-	project_container_names = core.get_project_container_names(project_name, ctx.hostId) if ctx.multiAction else None
-	core.restart_compose_project(project_name, ctx.hostId)
+	worked = core.restart_compose_project(ctx.containerName, ctx.hostId)
 	if ctx.multiAction:
-		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, project_container_names)
+		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, worked, pressed=ctx.multiAction)
 
 @callback(
 	name='runWholeProject',
@@ -534,12 +533,9 @@ def cb_restartWholeProject(ctx):
 	multi_action=True,
 )
 def cb_runWholeProject(ctx):
-	project_name = ctx.containerName
-	# Captured before acting so every service can be marked as done
-	project_container_names = core.get_project_container_names(project_name, ctx.hostId) if ctx.multiAction else None
-	core.run_compose_project(project_name, ctx.hostId)
+	worked = core.run_compose_project(ctx.containerName, ctx.hostId)
 	if ctx.multiAction:
-		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, project_container_names)
+		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, worked, pressed=ctx.multiAction)
 
 @callback(
 	name='stopWholeProject',
@@ -548,12 +544,9 @@ def cb_runWholeProject(ctx):
 	multi_action=True,
 )
 def cb_stopWholeProject(ctx):
-	project_name = ctx.containerName
-	# Captured before acting so every service can be marked as done
-	project_container_names = core.get_project_container_names(project_name, ctx.hostId) if ctx.multiAction else None
-	core.stop_compose_project(project_name, ctx.hostId)
+	worked = core.stop_compose_project(ctx.containerName, ctx.hostId)
 	if ctx.multiAction:
-		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, project_container_names)
+		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, worked, pressed=ctx.multiAction)
 
 @callback(
 	name='enterComposeProject',
@@ -563,7 +556,7 @@ def cb_stopWholeProject(ctx):
 )
 def cb_enterComposeProject(ctx):
 	project_name = ctx.containerName
-	project_info = core.project_info_or_none(ctx.hostId, project_name)
+	project_info = core.project_on(ctx.hostId, project_name)
 
 	if not project_info:
 		core.dead_end(f'{core.host_label(ctx.hostId)}{get_text("error_project_not_found", html.escape(str(project_name)))}')
@@ -574,8 +567,7 @@ def cb_enterComposeProject(ctx):
 	botones = []
 
 	# Add individual container buttons (sorted by status and service name)
-	for service_name in core.sort_project_services(project_info):
-		container = project_info.services[service_name]
+	for service_name, container in core.project_containers_in_order(project_info):
 		status_emoji = core.get_status_emoji(container.status, container.name, container, ctx.hostId)
 		botones.append(buttons.container_button(
 			status_emoji, service_name, f"compose|{core.container_ref(ctx.hostId, container)}"))
@@ -629,7 +621,7 @@ def cb_showProjectInfo(ctx):
 )
 def cb_confirmDeleteWholeProject(ctx):
 	project_name = ctx.containerName
-	project_info = core.project_info_or_none(ctx.hostId, project_name)
+	project_info = core.project_on(ctx.hostId, project_name)
 
 	if not project_info:
 		core.dead_end(f'{core.host_label(ctx.hostId)}{get_text("error_project_not_found", html.escape(str(project_name)))}')
@@ -781,6 +773,7 @@ def cb_settings(ctx):
 	name='settingsToggle',
 	params=('field',),
 	keeps_message=True,
+	once=True,
 )
 def cb_settingsToggle(ctx):
 	if ctx.field in core.SETTINGS_TOGGLES:
@@ -996,7 +989,7 @@ def cb_settingsUpdateIntervalSet(ctx):
 	name='settingsAskInterval',
 )
 def cb_settingsAskInterval(ctx):
-	core.ask_text_input(ctx.userId, "check_update_every_hours", "settings_ask_interval", back_to="update_when")
+	core.ask_text_input(ctx.userId, "check_update_every_hours", "settings_ask_interval", back_to="update_when", asked_from="update_interval_pick")
 
 @callback(
 	name='settingsUpdateAtTimes',
@@ -1016,6 +1009,7 @@ def cb_settingsUpdateTimePick(ctx):
 	name='settingsUpdateTimeToggle',
 	params=('value',),
 	keeps_message=True,
+	once=True,
 	answer_immediately=False,
 )
 def cb_settingsUpdateTimeToggle(ctx):
@@ -1054,11 +1048,11 @@ def cb_settingsClearChannel(ctx):
 	name='cancelTextInput',
 )
 def cb_cancelTextInput(ctx):
-	pending = core.load_text_input_state(ctx.userId)
-	core.clear_text_input_state(ctx.userId)
-	if pending and pending.get("back_to"):
-		core.hand_over_start_menu(ctx.chatId, pending.get("origin"))
-		core.send_settings_menu(screen=pending["back_to"])
+	# The question of this message, whoever it was asked: another one asked
+	# since goes on waiting for its answer.
+	pending = core.drop_typed_questions(ctx.userId, ctx.messageId, ctx.chatId) or {}
+	core.hand_over_start_menu(ctx.chatId, pending.get("origin"))
+	core.send_settings_menu(screen=pending.get("asked_from") or pending.get("back_to") or "main")
 
 @callback(
 	name='startMenu',
@@ -1223,11 +1217,13 @@ def cb_settingsHostUrlCancel(ctx):
 
 @callback(name="settingsHostRename", params=("value",), keeps_message=False)
 def cb_settingsHostRename(ctx):
-	core.ask_text_input(ctx.userId, f"host_rename:{ctx.value}", "settings_host_ask_name", back_to="hosts",
+	core.ask_text_input(ctx.userId, f"host_rename:{ctx.value}", "settings_host_ask_name", back_to="hosts", asked_from=f"host:{ctx.value}",
 						prompt_args=(core.host_alias(ctx.value),))
 
 
-@callback(name="settingsHostPause", params=("value",), keeps_message=True)
+# Once: the screen takes a while when the host does not answer, and a second tap
+# meanwhile undid the first.
+@callback(name="settingsHostPause", params=("value",), keeps_message=True, once=True)
 def cb_settingsHostPause(ctx):
 	"""
 	Pauses a host, or resumes it. One button: the screen it repaints says which

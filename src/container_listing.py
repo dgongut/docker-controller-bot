@@ -19,7 +19,8 @@ was created from, which the update cache is keyed by. The list repeats it
 as long as that tag still points at the container's image, and prints the
 image id instead once the tag has moved on — which is precisely a container
 with an update pending, whose new image the check has already pulled. Those
-are inspected, and only those.
+are inspected. So is a container the bot has just stopped that the list still
+has running: see note_stopped. And only those.
 
 Everything else an inspect carries —HostConfig beyond the network mode,
 the healthcheck definition, Mounts in full, ImageManifestDescriptor— is not
@@ -29,6 +30,7 @@ to be current. A listed object answers `listed` so a reader can tell.
 """
 
 import re
+import time
 
 import docker.errors
 from docker.models.containers import Container
@@ -118,10 +120,39 @@ def inspect_like(data):
 	return attrs
 
 
+# For how long the list is not taken at its word about a container the bot
+# stopped. Docker needs a few milliseconds, more on a slow disk; and past
+# them it costs nothing, since only one listed as running is asked about.
+STOP_SETTLES_SECONDS = 60
+_stopped_at = {}
+
+
+def note_stopped(container_id):
+	"""
+	Remembers that a container has just been stopped.
+
+	Docker 23 to 27 answer a stop as soon as the process is gone and update the
+	list afterwards: a menu painted again right after stopping something found
+	it running every time, and went on offering it. 20 and 28 on do not.
+	"""
+	now = time.monotonic()
+	for known, at in list(_stopped_at.items()):
+		if now - at > STOP_SETTLES_SECONDS:
+			_stopped_at.pop(known, None)
+	_stopped_at[container_id] = now
+
+
+def _may_have_stopped(data):
+	"""Whether the list says running of a container that was stopped a moment ago."""
+	at = _stopped_at.get(data.get("Id"))
+	return at is not None and data.get("State") in ("running", "restarting") and time.monotonic() - at <= STOP_SETTLES_SECONDS
+
+
 def list_containers(client, all=False, filters=None, where=""):
 	"""
 	The containers a daemon lists, as Container objects, in one request —
-	plus an inspect for each one whose image reference the list cannot give.
+	plus an inspect for each one whose image reference the list cannot give,
+	or whose state it may not have caught up with.
 
 	Takes the arguments `containers.list()` takes. `where` names the host
 	for the log line, one per listing rather than one per container.
@@ -129,10 +160,12 @@ def list_containers(client, all=False, filters=None, where=""):
 	listing = client.api.containers(all=all, filters=filters)
 	containers = []
 	inspected = 0
+	wanted = (filters or {}).get("status")
 	for data in listing:
-		if image_reference_moved(data):
+		settling = _may_have_stopped(data)
+		if settling or image_reference_moved(data):
 			try:
-				containers.append(client.containers.get(data["Id"]))
+				container = client.containers.get(data["Id"])
 			except docker.errors.NotFound:
 				# Gone between the list and now. The SDK's list() raises
 				# here and the whole listing fails with it; a container
@@ -140,9 +173,12 @@ def list_containers(client, all=False, filters=None, where=""):
 				debug(f"Container {str(data.get('Id'))[:12]} was removed while listing{f' {where}' if where else ''}")
 				continue
 			inspected += 1
+			# Listed for being up, and it is not any more.
+			if not (settling and wanted and container.status not in wanted):
+				containers.append(container)
 			continue
 		containers.append(ListedContainer(attrs=inspect_like(data), client=client, collection=client.containers))
 	total = len(listing)
 	debug(f"Using the container list for {where or 'the host'}: {total} containers in one request, "
-			f"{inspected} inspected for a moved image tag, {total - inspected} individual lookups avoided")
+			f"{inspected} inspected for a moved image tag or a recent stop, {total - inspected} individual lookups avoided")
 	return containers

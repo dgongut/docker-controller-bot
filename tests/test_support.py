@@ -466,3 +466,28 @@ def test_a_remote_host_is_answered_from_its_own_bindings():
 		assert bound_here, "el host local no se ha mirado"
 	finally:
 		shutil.rmtree(root, ignore_errors=True)
+
+
+def test_the_compose_says_what_the_container_has():
+	"""Files that Compose refused, or read as something else, or that left a limit out."""
+	import yaml
+	import compose_generator
+
+	def service(**config):
+		return yaml.safe_load(compose_generator.ComposeGenerator("web", dict(config, image="nginx")).to_yaml())["services"]["web"]
+	assert service(ports={"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}], "53/udp": [{"HostIp": "10.0.0.1", "HostPort": "53"}]})["ports"] == [
+		"127.0.0.1::80", "10.0.0.1:53:53/udp"]
+	rendered = compose_generator.ComposeGenerator("web", {"labels": {"commit": "1234e56", "a": "1e3", "b": "0o17", "c": "1.5", "d": "v1.5", "e": ".5"}}).to_yaml()
+	for value in ("1234e56", "1e3", "0o17", "1.5", ".5"):
+		assert f"'{value}'" in rendered, rendered
+	assert "d: v1.5\n" in rendered, rendered
+	assert service(entrypoint=[""], command=["sleep", "1"])["entrypoint"] == []
+	assert "entrypoint" not in service(entrypoint=None)
+	mount = {"Type": "bind", "Source": "/srv", "Target": "/data"}
+	for options, read_only, written in (("rslave", False, "/srv:/data:rslave"), ("rshared", True, "/srv:/data:ro,rshared"), ("rprivate", True, "/srv:/data:ro"), (None, False, "/srv:/data")):
+		assert service(mounts_list=[dict(mount, ReadOnly=read_only, BindOptions={"Propagation": options} if options else None)])["volumes"] == [written]
+	memory = 256 * 1024 ** 2
+	for swap, written in ((2 * memory, None), (-1, -1), (memory, "256m"), (0, None)):
+		assert service(mem_limit=memory, memswap_limit=swap).get("memswap_limit") == written, swap
+	assert service(cpu_quota=50000)["cpus"] == 0.5 and "cpus" not in service(cpu_quota=0)
+

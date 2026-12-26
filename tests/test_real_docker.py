@@ -379,7 +379,9 @@ def test_a_second_compose_keeps_the_main_network_and_its_mac():
 	Not on Docker 29, which never says a MAC was set by hand, nor on Docker
 	28 after a Compose that gives the network mode as an id (2.29), which
 	has it not say it either. Docker 25 to 27 still tell it by the MAC
-	itself, theirs coming from the address.
+	itself, theirs coming from the address. And 23 and 24 do not put it on
+	after one of those Compose, whoever writes the file: they only do it on a
+	network given by its name.
 	"""
 	from compose_generator import ComposeGenerator
 	_setup()
@@ -410,7 +412,7 @@ def test_a_second_compose_keeps_the_main_network_and_its_mac():
 			mode = after["HostConfig"]["NetworkMode"]
 			by_id = mode == client.networks.get(f"{PREFIX}zlan").id
 			assert mode == f"{PREFIX}zlan" or by_id, (generation, mode, document)
-			if not mac_unsaid:
+			if not mac_unsaid and not (by_id and _before_api("1.44")):
 				assert after["NetworkSettings"]["Networks"][f"{PREFIX}zlan"]["MacAddress"] == mac, (generation, document)
 				assert after["NetworkSettings"]["Networks"][f"{PREFIX}app"]["MacAddress"] != mac, (generation, document)
 			mac_unsaid = mac_unsaid or (by_id and not docker.utils.version_lt(client.api._version, "1.48"))
@@ -708,6 +710,59 @@ def test_a_container_on_anothers_network_outside_compose_follows_it():
 		cleanup()
 
 
+def test_the_apps_behind_a_vpn_stay_on_their_version():
+	"""
+	They are created again when it is updated, for their network, and it was
+	by their tag: with the update check having pulled the new image onto it,
+	they went up a version too, and only the VPN was named.
+	"""
+	_setup()
+	core, sent = _load()
+	try:
+		old = publish("1")
+		vpn = run("vpn")
+		app = run("app", network_mode=f"container:{vpn.id}")
+		assert app.image.id == vpn.image.id
+		old = app.image.id
+		publish("2")
+		# What the check for updates does.
+		new = client.images.pull(f"{IMAGE}:latest").id
+		assert new != old
+		ok, result = core.perform_container_update(_ref(core, vpn), vpn.name)
+		assert ok, (result, sent)
+		vpn, app = fetch("vpn"), fetch("app")
+		assert vpn.image.id == new and app.image.id == old, (vpn.image.id, app.image.id, old, new)
+		assert app.attrs["HostConfig"]["NetworkMode"] == f"container:{vpn.id}" and app.status == "running"
+		assert app.attrs["Config"]["Image"] == f"{IMAGE}:latest" and client.images.get(f"{IMAGE}:latest").id == new
+	finally:
+		cleanup()
+
+
+def test_a_cleared_entrypoint_stays_cleared():
+	"""Docker says nothing of it but its absence, and the updated container took the image's."""
+	from compose_generator import ComposeGenerator
+	_setup()
+	try:
+		entrypoint = 'ENTRYPOINT ["/bin/echo", "soy la imagen"]'
+		publish("1", entrypoint)
+		label = ["--label", "dcbtest=1"]
+		for name, extra in (("cleared", ["--entrypoint", ""]), ("asitis", [])):
+			done = subprocess.run(["docker", "run", "-d", *label, "--name", PREFIX + name, *extra, f"{IMAGE}:latest",
+									"sleep", "300"], capture_output=True, text=True)
+			assert done.returncode == 0, done.stderr
+		document = ComposeGenerator("cleared", docker_update.extract_container_config(fetch("cleared"))).to_yaml()
+		assert "entrypoint: []" in document, document
+		publish("2", entrypoint)
+		result, errors = update(fetch("cleared"))
+		assert result == "updated_container", (result, errors)
+		after = fetch("cleared")
+		assert after.status == "running" and not [part for part in after.attrs["Config"]["Entrypoint"] or [] if part], after.attrs["Config"]["Entrypoint"]
+		assert after.attrs["Config"]["Labels"]["app.version"] == "2"
+		assert docker_update.extract_container_config(fetch("asitis"))["entrypoint"] is None
+	finally:
+		cleanup()
+
+
 def test_a_single_update_through_the_bot_ends_in_its_summary():
 	_setup()
 	core, sent = _load()
@@ -875,6 +930,22 @@ services:
 """
 
 
+def _before_api(version):
+	"""Whether this Docker is older than the one that brought that API: 1.42 is 23, 1.44 is 25, 1.45 is 26."""
+	return docker.utils.version_lt(client.api._version, version)
+
+
+def _monster():
+	"""MONSTER and how many containers it makes, without what this Docker, and the Compose of its day, do not know."""
+	document, containers = MONSTER, 14
+	if _before_api("1.45"):
+		# A volume's subpath came with 26.
+		document, containers = document[:document.index("  subpath:\n")] + document[document.index("  tmpfsmode:\n"):], 13
+	if _before_api("1.42"):
+		document = "".join(line for line in document.splitlines(True) if "annotations:" not in line)
+	return document, containers
+
+
 def _compose_project(document, extra_files=None):
 	"""Writes a compose project to a temporary directory and brings it up."""
 	directory = tempfile.mkdtemp()
@@ -938,9 +1009,10 @@ def test_every_service_of_a_monstrous_compose_survives_its_update():
 		client.containers.run(BASE, ["mkdir", "-p", "/v/inner"], remove=True,
 								volumes={f"{PREFIX}sub": {"bind": "/v", "mode": "rw"}})
 		publish("1")
-		_compose_project(MONSTER, {"secret.txt": "s3cr3t\n", "bindsrc/f": "hi\n"})
+		monster, containers = _monster()
+		_compose_project(monster, {"secret.txt": "s3cr3t\n", "bindsrc/f": "hi\n"})
 		before = {name: c.attrs for name, c in _project_containers().items()}
-		assert len(before) == 14, sorted(before)
+		assert len(before) == containers, sorted(before)
 		publish("2")
 		failed = []
 		for name in sorted(before):
@@ -1265,22 +1337,28 @@ def test_docker_run_oddities_survive_their_update():
 		# was the next container's on that address.
 		# And a network given by its short id with endpoint options, which
 		# Docker lists twice; created on both, it would not start.
+		# Two networks in a run, and a MAC for one of them, are Docker 25's.
 		later = [
-			["run", "-d", *label, "--name", f"{PREFIX}byid",
-				"--network", f"name={client.networks.get(f'{PREFIX}idnet').id},mac-address=02:42:ac:1f:e8:0b",
-				"--network", f"{PREFIX}gwb", image],
 			["run", "-d", *label, "--name", f"{PREFIX}holder", "--network", f"{PREFIX}dyn", image],
 			["run", "-d", *label, "--name", f"{PREFIX}dyn", "--network", f"{PREFIX}gwb", image],
 			["network", "connect", f"{PREFIX}dyn", f"{PREFIX}dyn"],
 			["rm", "-f", "-v", f"{PREFIX}holder"],
-			["run", "-d", *label, "--name", f"{PREFIX}byshort",
-				"--network", f"name={client.networks.get(f'{PREFIX}short').id[:12]},ip=172.31.234.30{gw_main}",
-				"--network", f"name={PREFIX}short2,mac-address=02:aa:00:00:02:40{gw_second}", image],
 		]
+		names.append("dyn")
+		several_networks = not _before_api("1.44")
+		if several_networks:
+			later += [
+				["run", "-d", *label, "--name", f"{PREFIX}byid",
+					"--network", f"name={client.networks.get(f'{PREFIX}idnet').id},mac-address=02:42:ac:1f:e8:0b",
+					"--network", f"{PREFIX}gwb", image],
+				["run", "-d", *label, "--name", f"{PREFIX}byshort",
+					"--network", f"name={client.networks.get(f'{PREFIX}short').id[:12]},ip=172.31.234.30{gw_main}",
+					"--network", f"name={PREFIX}short2,mac-address=02:aa:00:00:02:40{gw_second}", image],
+			]
+			names.append("byid")
 		for command in later:
 			done = subprocess.run(["docker", *command], capture_output=True, text=True)
 			assert done.returncode == 0, (command, done.stderr)
-		names += ["byid", "dyn"]
 		before = {name: fetch(name).attrs for name in names}
 		publish("2")
 		found = {}
@@ -1317,6 +1395,8 @@ def test_docker_run_oddities_survive_their_update():
 		# first under the short id and under its name: it came back connected
 		# to the second after the create, which Docker 25 to 28 do without the
 		# MAC asked for, and the first lost its gateway priority.
+		if not several_networks:
+			return
 		result, errors = update(fetch("byshort"))
 		assert result == "updated_container", (result, errors)
 		byshort = fetch("byshort")
@@ -1371,7 +1451,7 @@ def test_the_compose_of_every_monstrous_service_is_a_valid_file():
 		client.containers.run(BASE, ["mkdir", "-p", "/v/inner"], remove=True,
 								volumes={f"{PREFIX}sub": {"bind": "/v", "mode": "rw"}})
 		publish("1")
-		_compose_project(MONSTER, {"secret.txt": "s3cr3t\n", "bindsrc/f": "hi\n"})
+		_compose_project(_monster()[0], {"secret.txt": "s3cr3t\n", "bindsrc/f": "hi\n"})
 		invalid = {}
 		for name, container in sorted(_project_containers().items()):
 			document = ComposeGenerator(name, docker_update.extract_container_config(container)).to_yaml()
@@ -1382,6 +1462,32 @@ def test_the_compose_of_every_monstrous_service_is_a_valid_file():
 			if done.returncode:
 				invalid[name] = done.stderr.strip() + "\n" + document
 		assert not invalid, "\n\n".join(f"{n}: {e}" for n, e in invalid.items())
+	finally:
+		cleanup()
+
+
+def test_the_compose_of_what_is_run_by_hand_is_a_valid_file():
+	"""Compose refused an address without a port, a container named by an id that is gone, and a word that looks like a number."""
+	from compose_generator import ComposeGenerator
+	_setup()
+	core, _sent = _load()
+	try:
+		publish("1")
+		image, label = f"{IMAGE}:latest", ["--label", "dcbtest=1"]
+		for command in (["--name", f"{PREFIX}vpn", "-p", "127.0.0.1::80"],
+						["--name", f"{PREFIX}app", "--network", f"container:{PREFIX}vpn", "--label", "commit=1234e56", "-e", "N=1e3",
+							"--memory", "64m", "--memory-swap", "96m", "--cpu-quota", "50000"]):
+			done = subprocess.run(["docker", "run", "-d", *label, *command, image], capture_output=True, text=True)
+			assert done.returncode == 0, done.stderr
+		for name, expected in (("vpn", "'127.0.0.1::80'"), ("app", f"container:{PREFIX}vpn")):
+			document = core.generate_docker_compose(fetch(name))
+			assert expected in document, document
+			directory = tempfile.mkdtemp()
+			with open(os.path.join(directory, "compose.yaml"), "w") as handle:
+				handle.write(document)
+			done = subprocess.run(["docker", "compose", "config"], cwd=directory, capture_output=True, text=True)
+			assert done.returncode == 0, done.stderr + "\n" + document
+		assert "1234e56" in done.stdout and "memswap_limit" in done.stdout and "cpus: 0.5" in done.stdout, done.stdout
 	finally:
 		cleanup()
 
@@ -1750,6 +1856,25 @@ def test_starting_a_paused_container_resumes_it():
 		cleanup()
 
 
+def test_what_was_just_stopped_is_not_listed_as_running():
+	"""
+	Docker 23 to 27 answer a stop before their list has it: read right away, as
+	the menu of /stop is painted again, it said running every time.
+	"""
+	_setup()
+	from docker_update import stop_container
+	import container_listing
+	try:
+		for number in range(5):
+			container = client.containers.run(BASE, ["sh", "-c", "trap 'exit 0' TERM; sleep 3600 & wait"],
+											  name=f"{PREFIX}listed-{number}", detach=True, labels=LABEL)
+			stop_container(container)
+			listed = {c.name: c.status for c in container_listing.list_containers(client, all=True)}
+			assert listed[container.name] == "exited", listed
+	finally:
+		cleanup()
+
+
 def test_the_monitor_hears_through_its_filter_what_it_reads():
 	"""
 	The event stream asks the daemon only for MONITORED_EVENTS. A filter that
@@ -1782,10 +1907,12 @@ def test_the_monitor_hears_through_its_filter_what_it_reads():
 			name=f"{PREFIX}ev-problems", detach=True, labels=dict(LABEL, **{"DCB-Notifications": "problems"}),
 			healthcheck={"test": ["CMD-SHELL", "test -f /ok"], "interval": 1_000_000_000, "retries": 1})
 		# 32m and not 8m, which was too little for runc itself now and then.
-		# Filled by `tail`, which reads /dev/zero as one endless line: a shell
-		# doubling a string got there late on a slow runner, and the test
-		# ended before the oom it was waiting for.
-		quiet = client.containers.run(BASE, ["sh", "-c", "sleep 1; tail /dev/zero"],
+		# Filled by `tail`, which reads /dev/zero as one endless line, and
+		# again and again: what is killed is `tail`, and the shell goes on.
+		# When running out of memory ended the container Docker could lose
+		# the oom, busy as it was with the end, and there was no other to
+		# wait for.
+		quiet = client.containers.run(BASE, ["sh", "-c", "while :; do sleep 1; tail /dev/zero; done"],
 									  name=f"{PREFIX}ev-quiet", detach=True, mem_limit="32m", memswap_limit="32m",
 									  labels=dict(LABEL, **{"DCB-Notifications": "none"}))
 		# Until both have happened, not a fixed time: the oom as well, which
@@ -1796,6 +1923,7 @@ def test_the_monitor_hears_through_its_filter_what_it_reads():
 			time.sleep(0.5)
 		plain.stop(timeout=5)
 		problems.stop(timeout=5)
+		quiet.kill()
 		time.sleep(3)
 	finally:
 		monitor.stop()
@@ -1819,7 +1947,8 @@ def test_a_prune_deletes_what_it_said_it_would():
 	"""
 	There is no dry run to ask: what is unused is worked out, and it is only
 	worth saying if it is what Docker then deletes. On the versions the bot
-	meets, which do not agree: 28 lists as unused a network in use.
+	meets, which do not agree: 28 lists as unused a network in use, and before
+	23 the volumes with a name went too.
 
 	Only on a Docker that is thrown away, and says so: it prunes all of it, and
 	not just what these tests made.
@@ -1841,9 +1970,16 @@ def test_a_prune_deletes_what_it_said_it_would():
 	for network in ("libre", "usada", "parada"):
 		client.networks.create(name(network), labels=labels)
 	client.networks.get(name("usada")).connect(name("viva"))
+	done = subprocess.run(["docker", "network", "create", "--config-only", "--label", "dcbtest=1", name("plantilla")], capture_output=True, text=True)
+	assert done.returncode == 0, done.stderr
 	client.networks.get(name("parada")).connect(name("creada"))
 	client.volumes.create(name("con-nombre"), labels=labels)
 	client.containers.create(BASE, name=name("anonimo"), volumes=["/datos"], labels=labels).remove()
+	# As an NFS share would be: with a name, and without one.
+	options = {"type": "tmpfs", "device": "tmpfs", "o": "size=1m"}
+	client.volumes.create(name("con-opciones"), driver_opts=options, labels=labels)
+	client.containers.create(BASE, name=name("opciones"), labels=labels, mounts=[docker.types.Mount(
+		"/datos", None, type="volume", driver_config=docker.types.DriverConfig("local", options))]).remove()
 	try:
 		names = lambda: {entry["Names"][0].lstrip("/") for entry in api.containers(all=True)}
 		networks = lambda: {network["Name"] for network in api.networks()}
@@ -1855,10 +1991,12 @@ def test_a_prune_deletes_what_it_said_it_would():
 			message, _details, _cleaned = getattr(owner, f"prune_{kind}")()
 			gone = before - there()
 			assert len(gone) == said.count, (kind, said, gone, message)
-			if kind in ("networks", "containers"):
+			if kind in ("networks", "containers") or said.names and kind == "volumes":
 				assert gone == set(said.names), (kind, said, gone)
-		assert name("con-nombre") in volumes() and name("usada") in networks() and {name("viva"), name("pausada")} <= names()
-		assert owner.prune_preview("builds") is not None
+		assert (name("con-nombre") in volumes()) != _before_api("1.42")
+		assert name("con-opciones") in volumes() and name("usada") in networks() and {name("viva"), name("pausada")} <= names()
+		# Before 23 it takes reading the whole disk, and is not told.
+		assert (owner.prune_preview("builds") is None) == _before_api("1.42")
 	finally:
 		cleanup()
 

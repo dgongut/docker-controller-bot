@@ -218,6 +218,21 @@ def record_run(task_id, outcome, reason=None, *args):
 		store.state_set("schedule_runs", runs)
 
 
+def close_interrupted_runs():
+	"""
+	Notes as cut short the commands and prunes that were running when the bot
+	stopped: nobody is waiting for their end any more, and until its next run
+	the task read as still running.
+	"""
+	with _runs_lock:
+		runs = dict(store.state_get("schedule_runs") or {})
+		cut = [task_id for task_id, run in runs.items() if isinstance(run, dict) and run.get("outcome") == "running"]
+		for task_id in cut:
+			runs[task_id] = {**runs[task_id], "outcome": "failed", "reason": "schedule_reason_interrupted", "args": []}
+		if cut:
+			store.state_set("schedule_runs", runs)
+
+
 def forget_run(task_id):
 	with _runs_lock:
 		runs = dict(store.state_get("schedule_runs") or {})
@@ -233,6 +248,12 @@ def record_exec(task_id, result):
 		record_run(task_id, "ok")
 	else:
 		record_run(task_id, "failed", "schedule_reason_exit_code", result[1])
+
+
+def last_run_at(task):
+	"""The epoch second a task last ran at, or 0."""
+	at = ((store.state_get("schedule_runs") or {}).get(str(task["id"])) or {}).get("at")
+	return at if isinstance(at, (int, float)) else 0
 
 
 def last_run_text(task):
@@ -485,6 +506,12 @@ def load_state(user_id):
 	"""The question open for `user_id`, or None."""
 	state = core.read_cache_item(f"schedule_state_{user_id}")
 	return state if isinstance(state, dict) and state.get("asking") else None
+
+
+def typed_state(user_id):
+	"""The question open for `user_id` when it is answered by typing, or None."""
+	state = load_state(user_id)
+	return state if state and state["asking"] in TYPED else None
 
 
 def save_state(user_id, state):
@@ -896,7 +923,7 @@ def cb_schedRun(ctx):
 	task = pressed_task(ctx)
 	if not task:
 		return
-	scheduler.run_task(task)
+	scheduler.run_task(task, pressed=True)
 	# Shown again with how it went. A command or a prune is still running:
 	# its result comes when it ends, in its details next time they are opened.
 	task = core.schedule_manager.get(task["id"])
@@ -1038,6 +1065,7 @@ class Scheduler:
 		The @reboot tasks run here and not on the main thread, where an exec
 		that hangs held up the start of polling with it.
 		"""
+		close_interrupted_runs()
 		self._run_reboot_tasks()
 		while True:
 			try:
@@ -1060,6 +1088,7 @@ class Scheduler:
 			self._check_down_hosts()
 		except Exception as e:
 			debug(f"Could not check the hosts whose schedules were skipped: {e}")
+		starting = self._last_minute is None
 		due = self._minutes_due(now)
 		if not due:
 			return
@@ -1071,6 +1100,10 @@ class Scheduler:
 			# Once even if it matches more than one of the minutes made up for:
 			# catching up is about not losing a run, not about bunching them.
 			if task["enabled"] and task["cron"] != "@reboot" and any(fires(task["cron"], minute) for minute in due):
+				if starting and 0 <= last_run_at(task) - due[0].timestamp() < 60:
+					# The bot restarted within the minute it had run it in.
+					debug(f"Schedule {task['name']} had already run in this minute")
+					continue
 				self.run_task(task)
 
 	def _minutes_due(self, now):
@@ -1105,11 +1138,12 @@ class Scheduler:
 			self._last_minute = due[-1]
 		return due
 
-	def run_task(self, task):
+	def run_task(self, task, pressed=False):
 		"""
 		Runs one task now, notes how it went for its details, and returns that:
 		"ok", "skipped", "failed", or "running" for a command or a prune, whose
-		end is noted when it comes.
+		end is noted when it comes. `pressed` is for Run now, which asks the
+		host whatever was known of it.
 
 		Only a host removed from the bot switches a task off: it is not coming
 		back, and the task has to be moved. A paused host, one that does not
@@ -1118,12 +1152,12 @@ class Scheduler:
 		used to cost the task for good.
 		"""
 		forget_failures()
-		outcome, reason, *args = self._attempt(task)
+		outcome, reason, *args = self._attempt(task, pressed)
 		if outcome != "running":
 			record_run(task["id"], outcome, reason, *args)
 		return outcome
 
-	def _attempt(self, task):
+	def _attempt(self, task, pressed=False):
 		action = task["action"]
 		name = html.escape(task["name"])
 		try:
@@ -1147,7 +1181,7 @@ class Scheduler:
 			if host_registry.is_paused(host):
 				debug(f"Schedule {task['name']} skipped: host {host_registry.alias(host)} is paused")
 				return "skipped", "schedule_reason_host_paused"
-			if host in self._down_hosts:
+			if host in self._down_hosts and not pressed:
 				# Asked once a minute whether it is back, in _check_down_hosts.
 				# Asked by every task too, each one waited out the timeout in
 				# turn and held up every task behind it.
@@ -1186,7 +1220,7 @@ class Scheduler:
 				if first:
 					self._down_hosts[e.host_id] = time.monotonic()
 			if first:
-				self._notify(get_text("schedule_skipped_host_down", name, core.host_alias(e.host_id)))
+				core.notify_or_keep(("schedules, host", e.host_id), get_text("schedule_skipped_host_down", name, core.host_alias(e.host_id)))
 			return "skipped", "schedule_reason_host_down"
 		except Exception as e:
 			error(f"Error running schedule {task['name']} [{action}]: [{e}]")
@@ -1218,7 +1252,7 @@ class Scheduler:
 				(self._missing.add if missing else self._missing.discard)(key)
 		if changed:
 			notice = "schedule_skipped_container_missing" if missing else "schedule_container_back"
-			self._notify(core.host_label(host) + get_text(notice, *texts))
+			core.notify_or_keep(("schedules, container", *key), core.host_label(host) + get_text(notice, *texts))
 		if missing:
 			warning(f"Schedule {task['name']} skipped: container {container_name} is not on {host}")
 			return None
@@ -1226,7 +1260,8 @@ class Scheduler:
 
 	def _queue_prune(self, owner, task):
 		"""Leaves a scheduled prune to the prune worker, starting it if needed."""
-		self._prunes.put((owner, task))
+		# With where Run now was pressed, which is where it answers.
+		self._prunes.put((owner, task, core.reply_target()))
 		with self._prune_lock:
 			if self._prune_worker is None or not self._prune_worker.is_alive():
 				self._prune_worker = threading.Thread(target=self._prune_loop, name="scheduled-prunes", daemon=True)
@@ -1241,12 +1276,16 @@ class Scheduler:
 		host only get Docker's "already running".
 		"""
 		while True:
-			owner, task = self._prunes.get()
+			owner, task, target = self._prunes.get()
 			try:
+				if target:
+					core.set_reply_context(*target)
 				self._run_prune(owner, task)
 			except Exception as e:
 				error(f"Error running scheduled prune {task['name']}: [{e}]")
 				record_run(task["id"], "failed", "schedule_reason_error")
+			finally:
+				core.clear_reply_context()
 
 	def _run_prune(self, owner, task):
 		forget_failures()
@@ -1268,13 +1307,6 @@ class Scheduler:
 		loading = core.send_message(message=get_text("loading_file"))
 		core.send_document(document=core.get_temporal_file(details, get_text(f"button_{prune_type}")),
 							reply_markup=core.create_simple_keyboard("button_close"), caption=message, over=loading)
-
-	def _notify(self, message):
-		"""One of the scheduler's own notices, kept quiet while muted."""
-		if core.is_muted():
-			debug(f"Message [{message}] omitted because muted")
-			return
-		core.send_message_to_notification_channel(message=message)
 
 	def _check_down_hosts(self):
 		"""
@@ -1298,19 +1330,18 @@ class Scheduler:
 		# Asked without the lock: a host that does not answer takes its timeout,
 		# and Run now would wait it out.
 		entries = {host_id: host_registry.host(host_id) for host_id in down}
-		statuses = host_registry.status_snapshot(entries=[entry for entry in entries.values() if entry])
+		statuses = host_registry.status_snapshot(entries=[entry for entry in entries.values() if entry and not entry.get("paused")])
 		with self._lock:
 			for host_id, entry in entries.items():
-				if entry is None:
-					# Removed meanwhile: nothing will come back.
+				if entry is None or entry.get("paused"):
+					# Removed meanwhile, or paused: nothing will come back, and
+					# a paused host is not to be asked anything.
 					self._down_hosts.pop(host_id, None)
 			back = {host_id: self._down_hosts.pop(host_id) for host_id, (ok, _reason) in statuses.items()
 					if ok and host_id in self._down_hosts}
 		for host_id, since in back.items():
-			announced_there = (core.HostAvailability.watched(entries[host_id])
-								and time.monotonic() - since >= core.HostAvailability.DOWN_AFTER_SECONDS)
-			if not announced_there:
-				self._notify(get_text("schedule_host_back", core.host_alias(host_id)))
+			if not core.event_monitors.availability.tells_return(host_id, since):
+				core.notify_or_keep(("schedules, host", host_id), get_text("schedule_host_back", core.host_alias(host_id)))
 
 
 scheduler = Scheduler()

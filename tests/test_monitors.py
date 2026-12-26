@@ -522,7 +522,7 @@ def test_the_tracker_forgets_containers_that_went_quiet():
 	for name in ("a", "b", "c"):
 		tracker.should_announce("die", name)
 		tracker.should_announce("kill", name + "-k")
-	clock.advance(dcb.RestartLoopTracker.WINDOW_SECONDS + 1)
+	clock.advance(max(dcb.RestartLoopTracker.WINDOW_SECONDS, dcb.RestartLoopTracker.KILL_SECONDS) + 1)
 	tracker.should_announce("die", "nuevo")
 	assert set(tracker._stops) == {"nuevo"}, tracker._stops
 	assert tracker._killed == {}, tracker._killed
@@ -756,3 +756,221 @@ def test_a_log_excerpt_keeps_the_end_and_fits_in_a_message():
 	assert "línea 49" in excerpt and "línea 30" not in excerpt
 	assert len(excerpt) < 1600, len(excerpt)
 	assert dcb.log_excerpt("\n  \n") is None and dcb.log_excerpt(None) is None
+
+
+# --- Notices that were false, late or never came ------------------------------
+
+def _loop_of(monitor, clock):
+	"""Its restart loops on a clock of the test's, still telling through the monitor."""
+	loops = monitor.restart_loops
+	loops._clock, loops._schedule = clock, clock.schedule
+	return loops
+
+
+def _loops(monitor, times=4):
+	for _ in range(times):
+		monitor._handle_event(_event("die", exitCode="1"))
+		monitor._handle_event(_event("start"))
+
+
+def test_a_loop_ended_by_an_update_a_removal_or_silence_says_nothing_later():
+	"""Two minutes after being fixed with an update, and running, it was said to have stopped."""
+	for ends in ("update", "removal", "silence"):
+		monitor, announced = _monitor_with_logs()
+		clock = _Clock()
+		_loop_of(monitor, clock)
+		try:
+			_loops(monitor)
+			assert announced[-1][0] == dcb.get_text("restart_loop", "app"), announced
+			announced.clear()
+			if ends == "update":
+				dcb.hold_container_events("h_local", ["app"])
+				for action in ("kill", "die", "create", "start"):
+					monitor._handle_event(_event(action))
+				dcb.release_container_events("h_local", ["app"])
+			elif ends == "removal":
+				monitor._handle_event(_event("destroy"))
+			else:
+				assert store.set_container_notification_level("h_local", "app", "none")
+				monitor._handle_event(_event("die", exitCode="1"))
+			clock.advance(3600)
+			assert announced == [], (ends, announced)
+		finally:
+			dcb._held_events.clear()
+			store.forget_host_containers("h_local")
+
+
+def test_what_goes_wrong_right_after_an_update_is_told():
+	"""For half a minute after it, everything was taken for a leftover of the update: a crash was lost for good."""
+	monitor, announced = _monitor_with_logs(health_output="curl: (7)")
+	try:
+		dcb.hold_container_events("h_local", ["app"])
+		for action, attributes in (("kill", {}), ("die", {"exitCode": "143"}), ("start", {}), ("health_status: unhealthy", {})):
+			monitor._handle_event(_event(action, **attributes))
+		assert announced == [], "mientras se actualiza no se cuenta nada"
+		dcb.release_container_events("h_local", ["app"])
+		monitor._handle_event(_event("start"))
+		assert announced == [], "su último evento, que llega tarde"
+		monitor._handle_event(_event("health_status: unhealthy"))
+		monitor._handle_event(_event("die", exitCode="1"))
+		assert [message for message, _ in announced] == [
+			dcb.get_text("container_unhealthy", "app"), dcb.get_text("container_failed", "app", "1")], announced
+		# Nor what someone asks for in that time.
+		announced.clear()
+		monitor._handle_event(_event("kill", signal="15"))
+		from unittest.mock import MagicMock
+		dcb.action_lines._lines[("h_local", "app")] = [(MagicMock(), False, dcb.notice_place())]
+		monitor._handle_event(_event("die", exitCode="0"))
+		assert [message for message, _ in announced] == [dcb.get_text("stopped_container", "app")], announced
+	finally:
+		dcb._held_events.clear()
+		dcb.action_lines._lines.clear()
+
+
+def test_a_job_that_something_else_starts_is_not_in_a_loop():
+	"""One that cron runs every minute was said to be in a restart loop, and then nothing more of it."""
+	from unittest.mock import MagicMock
+
+	for policy, loop in (({"Name": "no"}, False), ({"Name": ""}, False), ({"Name": "always"}, True), (None, True)):
+		monitor, announced = _monitor_with_logs()
+		_loop_of(monitor, _Clock())
+		monitor._inspect = lambda container_id: MagicMock(attrs={"HostConfig": {"RestartPolicy": policy}} if policy else {})
+		_loops(monitor, times=7)
+		said = [message for message, _ in announced]
+		assert (dcb.get_text("restart_loop", "app") in said) == loop, (policy, said)
+		assert loop or said.count(dcb.get_text("container_failed", "app", "1")) == 7, (policy, said)
+
+
+def test_a_stop_can_take_its_time_and_a_reload_is_not_one():
+	"""Past a minute, a stop that was asked for read as a failure; and a crash on reloading, as one asked for."""
+	failed, stopped = dcb.get_text("container_failed", "app", "143 (SIGTERM)"), dcb.get_text("stopped_container", "app")
+	for signal, after, said in (("15", 5, stopped), ("15", 150, stopped), ("9", 150, stopped), ("15", 700, failed),
+								("1", 0, failed), ("10", 30, stopped), ("10", 90, failed), (None, 150, stopped)):
+		monitor, announced = _monitor_with_logs()
+		clock = _Clock()
+		_loop_of(monitor, clock)
+		monitor._handle_event(_event("kill", **({"signal": signal} if signal else {})))
+		clock.advance(after)
+		monitor._handle_event(_event("die", exitCode="143"))
+		assert [message for message, _ in announced] == [said], (signal, after, announced)
+
+
+def test_stopping_a_container_in_a_loop_is_told_at_once():
+	monitor, announced = _monitor_with_logs()
+	clock = _Clock()
+	_loop_of(monitor, clock)
+	_loops(monitor)
+	announced.clear()
+	monitor._handle_event(_event("kill", signal="15"))
+	monitor._handle_event(_event("die", exitCode="143"))
+	clock.advance(3600)
+	assert [message for message, _ in announced] == [dcb.get_text("stopped_container", "app")], announced
+
+
+def test_stopping_one_that_waits_to_start_again_is_told_by_whoever_stops_it():
+	"""Docker sends no event of that: the "stopping" line went, and that was all."""
+	from unittest.mock import MagicMock
+
+	owner = dcb.DockerManager.__new__(dcb.DockerManager)
+	owner.host_id, owner.client = "h_local", MagicMock()
+	container = owner.client.containers.get.return_value
+	container.labels = {}
+	told, forgotten = [], []
+	original = dcb.tell_in_place, dcb.event_monitors.forget_loop, dcb.is_own_container
+	dcb.tell_in_place = lambda host_id, name, labels, key, asked=False, restart=False: told.append((name, key, asked))
+	dcb.event_monitors.forget_loop = lambda host_id, name: forgotten.append((host_id, name))
+	dcb.is_own_container = lambda *a: False
+	try:
+		for status, said in (("running", 0), ("restarting", 1)):
+			container.status = status
+			assert owner.stop_container("abc12", "app") is None
+			assert told == [("app", "stopped_container", True)] * said and forgotten == [("h_local", "app")] * said, (status, told)
+	finally:
+		dcb.tell_in_place, dcb.event_monitors.forget_loop, dcb.is_own_container = original
+
+
+def test_a_quiet_host_is_asked_for_what_it_missed_too():
+	"""With no event since the bot started there was nothing to ask from, and what happened during the cut was lost."""
+	from unittest.mock import MagicMock
+	import time
+
+	store.set("hosts", ONE_HOST)
+	monitor = dcb.DockerEventMonitor("h_local")
+	client = MagicMock()
+	client.events.side_effect = lambda **kw: iter([])
+	original = host_registry.client
+	host_registry.client = lambda host_id: client
+	try:
+		opened = int(time.time())
+		monitor.detectar_eventos_contenedores()
+		assert "since" not in client.events.call_args.kwargs
+		monitor.detectar_eventos_contenedores()
+		assert opened <= client.events.call_args.kwargs["since"] <= opened + 2, client.events.call_args
+		monitor._listening_since = opened - 7200
+		monitor.detectar_eventos_contenedores()
+		assert client.events.call_args.kwargs["since"] >= opened - monitor.MAX_REPLAY_SECONDS
+	finally:
+		host_registry.client = original
+
+
+def test_what_is_replayed_says_when_it_happened():
+	"""It said "just now" of a failure ten minutes old, and three spread out were also a loop."""
+	from unittest.mock import MagicMock
+	import time
+
+	store.set("hosts", ONE_HOST)
+	monitor = dcb.DockerEventMonitor("h_local")
+	monitor._last_logs = lambda container_id: None
+	announced = []
+	monitor._announce = lambda message, at=None, **kw: announced.append((message, at))
+	now = int(time.time())
+	monitor._listening_since = now - 590
+	crashes = [dict(_event("die", exitCode="1"), timeNano=(now - ago) * 10**9) for ago in (580, 340, 100)]
+	live = dict(_event("die", exitCode="1", name="web"), timeNano=(now + 60) * 10**9)
+	client = MagicMock()
+	client.events.return_value = iter(crashes + [live])
+	original = host_registry.client
+	host_registry.client = lambda host_id: client
+	try:
+		monitor.detectar_eventos_contenedores()
+		failed = dcb.get_text("container_failed", "app", "1")
+		assert announced == [(failed, now - 580), (failed, now - 340), (failed, now - 100),
+							 (dcb.get_text("container_failed", "web", "1"), None)], announced
+	finally:
+		host_registry.client = original
+
+
+def test_what_goes_on_after_a_mute_is_told_when_it_ends():
+	"""Unhealthy, or in a loop, since before the mute ended: it counted as told, and nothing else ever came."""
+	import time
+
+	store.set("hosts", ONE_HOST)
+	sent = []
+	original = dcb.send_message_to_notification_channel
+	dcb.send_message_to_notification_channel = lambda message=None, **kw: sent.append(message)
+	unhealthy, healthy = dcb.get_text("container_unhealthy", "app"), dcb.get_text("container_healthy_again", "app")
+	title_of = lambda text: text.split("\n")[0]
+	dcb._unsaid.clear()
+
+	def during_a_mute(*actions):
+		store.state_set("mute_until", time.time() + 600)
+		for action in actions:
+			monitor._handle_event(_event(action))
+		assert sent == [], sent
+		store.state_set("mute_until", 0)
+		dcb.say_what_was_kept()
+		said = [title_of(message) for message in sent]
+		sent.clear()
+		return said
+	try:
+		monitor = dcb.DockerEventMonitor("h_local")
+		monitor._last_health_output = lambda container_id: None
+		assert during_a_mute("health_status: unhealthy") == [title_of(unhealthy)]
+		assert during_a_mute("health_status: healthy") == [title_of(healthy)]
+		assert during_a_mute("health_status: unhealthy", "health_status: healthy") == []
+		assert during_a_mute("health_status: unhealthy", "destroy") == []
+	finally:
+		dcb.send_message_to_notification_channel = original
+		store.state_set("mute_until", 0)
+		dcb._unsaid.clear()
+

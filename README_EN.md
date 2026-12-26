@@ -210,6 +210,7 @@ docker exec docker-controller-bot dcb-mute 0    # unmute
 - It waits for the bot to apply it, a couple of seconds, and exits non-zero if it has not.
 - The latest change wins, from the script or from `/mute`, longer or shorter.
 - Same limit as `/mute`.
+- When the mute ends, this one or that of `/mute`, the bot tells you what it only announces once and is still pending: updates found, containers failing their healthcheck or stuck in a restart loop, tasks left without their container. Not the starts and stops of that time.
 - If what you want is for the containers your backup stops to keep quiet, without silencing everything else, set them to "⚠️ Problems only": see *"What each container tells you about"*.
 - As in 4.x, you can also write by hand into `.muted_until`, inside the data volume (`/app/config`, or `/app/schedule` if your install still uses the 4.x one), the epoch second the mute ends at, or `0` to unmute: `sh -c 'echo $(( $(date +%s) + 3600 )) > /app/config/.muted_until'`. The bot applies it rounded up to the minute and deletes it, also when it finds it at startup.
 

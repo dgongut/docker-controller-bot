@@ -217,6 +217,7 @@ docker exec docker-controller-bot dcb-mute 0    # quita el silencio
 - Espera a que el bot lo aplique, un par de segundos, y sale con un código distinto de 0 si no lo ha hecho.
 - Manda el último cambio, venga del script o de `/mute`, sea más largo o más corto.
 - Tiene el mismo límite que `/mute`.
+- Al terminar el silencio, este o el de `/mute`, el bot te cuenta lo que solo avisa una vez y sigue pendiente: actualizaciones encontradas, contenedores que fallan su healthcheck o están en un bucle de reinicios, tareas que se han quedado sin su contenedor. Los arranques y las paradas de ese rato no.
 - Si lo que quieres es que no avisen los contenedores que para tu copia de seguridad, sin callar todo lo demás, ponles «⚠️ Solo problemas»: ver *«De qué avisa cada contenedor»*.
 - Como en la 4.x, también vale escribir a mano en `.muted_until`, dentro del volumen de datos (`/app/config`, o `/app/schedule` si tu instalación aún usa el de la 4.x), el segundo epoch en que termina el silencio, o `0` para quitarlo: `sh -c 'echo $(( $(date +%s) + 3600 )) > /app/config/.muted_until'`. El bot lo aplica redondeado al minuto hacia arriba y lo borra, también si lo encuentra al arrancar.
 
