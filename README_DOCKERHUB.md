@@ -10,7 +10,7 @@
 
 > Lleva el control de tus contenedores Docker desde un único lugar: tu Telegram.
 
-![Docker-Controller-Bot](https://raw.githubusercontent.com/dgongut/pictures/main/Docker-Controller-Bot/mockup.png)
+![Docker-Controller-Bot](https://raw.githubusercontent.com/dgongut/docker-controller-bot/main/assets/cover-es.png)
 
 📖 **Documentación completa** (hosts remotos paso a paso, NAS, TLS, FAQ) en [GitHub](https://github.com/dgongut/docker-controller-bot) · 🇬🇧 [README in English](https://github.com/dgongut/docker-controller-bot/blob/main/README_EN.md) · 📰 Novedades en el [canal de Telegram](https://t.me/dockercontrollerbotnews)
 

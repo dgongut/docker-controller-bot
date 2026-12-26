@@ -720,8 +720,8 @@ def test_no_module_imports_a_name_it_never_uses():
 		"imports que nadie lee:\n" + "\n".join(problems))
 
 
-# The release image, and the two for development.
-DOCKERFILES = ("Dockerfile", "dev/Dockerfile_debug", "dev/Dockerfile_local")
+# The release image, and the one for development.
+DOCKERFILES = ("Dockerfile", "dev/Dockerfile_local")
 
 
 def test_every_image_logs_as_it_goes():
@@ -738,10 +738,10 @@ def test_every_image_logs_as_it_goes():
 
 def test_the_image_ships_every_module():
 	"""
-	All three Dockerfiles named the modules one by one, and a new one was easy
-	to forget: formatting.py was left out of the local and debug images, which
-	would have started and crashed. Now they take src/ whole, and this checks
-	that they still do, and that src/ is where the code is.
+	The Dockerfiles named the modules one by one, and a new one was easy to
+	forget: formatting.py was left out of the ones for development, which would
+	have started and crashed. Now they take src/ whole, and this checks that
+	they still do, and that src/ is where the code is.
 	"""
 	modules = [n for n in os.listdir(harness.SRC) if n.endswith(".py")]
 	assert "docker-controller-bot.py" in modules and "core.py" in modules, modules

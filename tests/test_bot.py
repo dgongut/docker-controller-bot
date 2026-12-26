@@ -3726,7 +3726,7 @@ def test_two_listings_at_once_both_see_a_healthy_host():
 
 def test_ssh_hosts_are_bounded_in_every_image():
 	"""docker-py reads the ssh pipe with no timeout; ssh's own keepalive is the only bound."""
-	for name in ("Dockerfile", "dev/Dockerfile_debug", "dev/Dockerfile_local"):
+	for name in ("Dockerfile", "dev/Dockerfile_local"):
 		with open(os.path.join(harness.REPO, name), encoding="utf-8") as f:
 			text = f.read()
 		for option in ("BatchMode yes", "ConnectTimeout", "ServerAliveInterval", "ServerAliveCountMax"):
