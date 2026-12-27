@@ -11,6 +11,7 @@ import glob
 import itertools
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -124,7 +125,9 @@ class Chat:
 		"""(text, data) of every button on a message, by default the newest that has any."""
 		if message_id is None:
 			message_id = next(i for i in reversed(self.order) if self.messages[i][1])
-		markup = self.messages[message_id][1]
+		# The ones a task has under it in the menu too, as they read there.
+		message, markup = self.messages[message_id]
+		markup = dcb.buttons.plain_markup(re.sub(' about="[^"]*"', "", message or ""), markup)
 		return [(button.text, button.callback_data) for row in markup.keyboard for button in row] if markup else []
 
 	def data(self, message_id=None):
@@ -136,7 +139,7 @@ class Chat:
 
 	def holding(self, data):
 		"""The newest message with a button carrying `data`."""
-		return next(i for i in reversed(self.order) if data in self.data(i))
+		return next(i for i in reversed(self.order) if data in self.data(i) or f'data="{data}"' in (self.messages[i][0] or ""))
 
 	def press(self, data, message_id=None, user=ADMIN):
 		"""Presses `data` on `message_id`, by default the newest message that has it."""
@@ -526,8 +529,6 @@ def test_what_was_typed_never_breaks_a_screen():
 		task = _task(name="copia <diaria> & co", action="exec", container="db<x>",
 						command="mysql < dump.sql > out", show_output=SHOW_OUTPUT_FAILURES)
 		schedules.send_menu()
-		schedules.send_pick_list("edit")
-		schedules.send_pick_list("delete")
 		schedules.send_task(task)
 		for field in ("name", "command", "container", "show_output"):
 			chat.press(f"schedField|{task['id']}|{field}")
@@ -837,18 +838,15 @@ def test_a_question_that_could_not_be_sent_is_not_left_open():
 	_clear()
 
 
-def test_a_task_goes_back_to_its_list_and_the_list_to_the_menu():
+def test_a_task_goes_back_to_the_menu():
 	"""Typed as /schedule too, where neither had a way back at all: only out."""
 	_clear()
 	task = _task()
 	with Fleet(), Chat() as chat:
 		schedules.send_task(task)
-		assert chat.data()[-2:] == ["schedPick|edit", "cerrar"], chat.data()
-		chat.press("schedPick|edit")
-		assert f"schedOpen|{task['id']}" in chat.data()
 		assert chat.data()[-2:] == ["schedMenu", "cerrar"], chat.data()
 		chat.press("schedMenu")
-		assert "schedAdd" in chat.data() and chat.data()[-1] == "cerrar", chat.data()
+		assert f"schedOpen|{task['id']}" in chat.data() and chat.data()[-2:] == ["schedAdd", "cerrar"], chat.data()
 		assert "schedMenu" not in chat.data(), "el menú es la primera pantalla: solo se cierra"
 	_clear()
 
@@ -1043,7 +1041,7 @@ def test_deleting_asks_first():
 	_clear()
 	task = _task(name="copia <db>")
 	with Fleet(), Chat() as chat:
-		schedules.send_pick_list("delete")
+		schedules.send_menu()
 		chat.press(f"schedDelete|{task['id']}")
 		assert chat.last == text("schedule_delete_confirm", "copia &lt;db&gt;")
 		assert manager.get(task["id"]), "borrada sin confirmar"
@@ -1056,17 +1054,69 @@ def test_deleting_asks_first():
 	_clear()
 
 
-def test_the_lists_name_tasks_by_id_and_go_a_page_at_a_time():
-	"""By position, a stale list deleted another task; past a hundred buttons it never arrived."""
+def test_each_task_has_its_buttons_under_it_in_the_menu():
+	"""They were picked by number from a list, and before that by position: a stale one deleted another task."""
 	_clear()
-	tasks = [_task(name=f"t{number:03}") for number in range(85)]
+	on, off = _task(name="encendida"), _task(name="apagada", enabled=False)
 	with Fleet(), Chat() as chat:
-		schedules.send_pick_list("edit")
-		assert f"schedOpen|{tasks[0]['id']}" in chat.data() and f"schedOpen|{tasks[84]['id']}" not in chat.data()
-		chat.press("schedPickPage|edit|1")
-		assert f"schedOpen|{tasks[84]['id']}" in chat.data()
-		chat.press(f"schedOpen|{tasks[84]['id']}")
-		assert chat.last.startswith("<h2>⏰ t084</h2>"), chat.last
+		schedules.send_menu()
+		message, markup = chat.messages[chat.order[-1]]
+		blocks = harness.Rich(dcb.buttons.rich_html(message, markup)).blocks
+		assert [block["type"] for block in blocks] == [
+			"heading", *["heading", "table", "buttons", "buttons"] * 2, "divider", "buttons", "buttons"], blocks
+		under = [[button["callback_data"] for button in block["buttons"]] for block in blocks if block["type"] == "buttons"]
+		assert under == [
+			[f"schedOpen|{on['id']}", f"schedMenuRun|{on['id']}"], [f"schedMenuSwitch|{on['id']}|off", f"schedDelete|{on['id']}"],
+			[f"schedOpen|{off['id']}", f"schedMenuRun|{off['id']}"], [f"schedMenuSwitch|{off['id']}|on", f"schedDelete|{off['id']}"],
+			["schedAdd"], ["cerrar"]], under
+		# Where they are all together, each says of which task it is.
+		labels = harness.keyboard_labels(dcb.buttons.plain_markup(message, markup))
+		assert labels[0] == f"1 · {text('schedule_button_edit')}" and labels[4] == f"2 · {text('schedule_button_edit')}", labels
+	_clear()
+
+
+def test_what_is_done_from_the_menu_goes_back_to_the_menu():
+	_clear()
+	task = _task(action="mute", minutes=5)
+	ran = []
+	original = dcb.mute
+	dcb.mute = lambda minutes, **kw: ran.append(minutes)
+	try:
+		with Fleet(), Chat() as chat:
+			schedules.send_menu()
+			chat.press(f"schedMenuSwitch|{task['id']}|off")
+			assert not manager.get(task["id"])["enabled"] and text("schedule_disabled", task["name"]) in chat.texts()
+			assert chat.last.startswith(text("schedule_menu_title")) and f"schedMenuSwitch|{task['id']}|on" in chat.data()
+			chat.press(f"schedMenuRun|{task['id']}")
+			assert ran == [5] and chat.last.startswith(text("schedule_menu_title")), chat.last
+			assert text("schedule_label_last") in chat.last, chat.last
+			# From its own screen, it goes back to that one.
+			chat.press(f"schedOpen|{task['id']}")
+			chat.press(f"schedSwitch|{task['id']}|on")
+			assert chat.last.startswith("<h2>⏰"), chat.last
+	finally:
+		dcb.mute = original
+		_clear()
+
+
+def test_a_menu_of_many_tasks_never_leaves_one_apart_from_its_buttons():
+	"""It takes several messages, and a button of any of them takes them all away."""
+	_clear()
+	tasks = [_task(name=f"t{number:03}") for number in range(40)]
+	with Fleet(), Chat() as chat:
+		schedules.send_menu()
+		pieces = [chat.messages[message_id][0] for message_id in chat.order]
+		assert len(pieces) > 1, len(pieces)
+		for piece in pieces:
+			named = [task["id"] for task in tasks if f". {task['name']}</h3>" in piece]
+			assert named and all(f'data="schedDelete|{task["id"]}"' in piece for task in tasks if task["id"] in named), piece[-300:]
+			assert piece.count("schedDelete|") == len(named), piece[:200]
+		first, *others = list(chat.order)
+		chat.press(f"schedOpen|{tasks[0]['id']}", message_id=first)
+		assert chat.last.startswith("<h2>⏰ t000</h2>") and set(others) <= set(chat.deleted), chat.deleted
+		# The list there was before, still in a chat, opens the menu.
+		chat.press("schedPickPage|edit|1", message_id=first)
+		assert chat.data()[-2:] == ["schedAdd", "cerrar"], chat.data()
 	_clear()
 
 
@@ -1410,7 +1460,7 @@ def test_the_last_run_goes_with_its_task_and_survives_a_hand_edit():
 	task = _task()
 	schedules.record_run(task["id"], "ok")
 	with Fleet(), Chat() as chat:
-		schedules.send_pick_list("delete")
+		schedules.send_menu()
 		chat.press(f"schedDelete|{task['id']}")
 		chat.press(f"schedDeleteYes|{task['id']}")
 	assert str(task["id"]) not in (store.state_get("schedule_runs") or {})

@@ -95,18 +95,23 @@ def image_reference_moved(data):
 	return not bare_id or bare_id.startswith(bare_reference)
 
 
+def own_name(data):
+	"""
+	The name of a container in the daemon's list. One linked into another is
+	listed under its own and under the link ("/web/db"), in no promised order:
+	its own is the one without a path.
+	"""
+	names = [name.lstrip("/") for name in data.get("Names") or [] if isinstance(name, str) and name]
+	return next((name for name in names if "/" not in name), names[0] if names else str(data.get("Id") or "")[:12])
+
+
 def inspect_like(data):
 	"""
 	The list's entry for a container, with the fields an inspect carries
 	added where the list says the same thing under another name.
 	"""
 	attrs = dict(data)
-	# A container linked into another is listed under its own name and under
-	# the link ("/web/db"), in no promised order: its own is the one without
-	# a path.
-	names = [name.lstrip("/") for name in data.get("Names") or [] if isinstance(name, str) and name]
-	own = next((name for name in names if "/" not in name), names[0] if names else str(data.get("Id") or "")[:12])
-	attrs["Name"] = f"/{own}"
+	attrs["Name"] = f"/{own_name(data)}"
 	state = {"Status": data.get("State")}
 	health = health_from_status(data.get("Status"))
 	if health:

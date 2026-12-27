@@ -179,12 +179,12 @@ Casi todos funcionan de dos formas: escribe el comando solo (`/run`) y el bot te
 | Comando | Descripción |
 |---|---|
 | `/start` | Menú principal con botones, agrupados por tipo de acción |
-| `/list` | Listado completo de contenedores, agrupados por host si tienes varios |
+| `/list` | Listado completo de contenedores, agrupados por host si tienes varios. Toca el nombre de uno, o el de un proyecto, para abrir su información |
 | `/run` `/stop` `/restart` | Arranca / detiene / reinicia un contenedor o un proyecto Compose entero |
 | `/delete` | Elimina un contenedor o un proyecto Compose entero |
 | `/exec` | Ejecuta un comando dentro de un contenedor |
 | `/logs` `/logfile` | Logs en mensaje o como fichero |
-| `/checkupdate` | Comprueba si un contenedor, o un proyecto Compose entero, tiene actualización |
+| `/checkupdate` | Comprueba si un contenedor, un proyecto Compose entero o todos tienen actualización |
 | `/updateall` | Actualiza todos los contenedores, de todos los hosts a la vez. Si no hay nada pendiente te dice cuándo se comprobó y te deja comprobarlo en ese momento |
 | `/changetag` | Cambia el tag de la imagen (rollback o salto de versión). Primero salen los de la misma variante que el que usas |
 | `/compose` | Extrae el `docker-compose` de un contenedor o proyecto |
@@ -192,7 +192,7 @@ Casi todos funcionan de dos formas: escribe el comando solo (`/run`) y el bot te
 | `/ports` | Lista puertos usados, comprueba uno concreto o genera uno libre |
 | `/prune` | Limpia contenedores, imágenes, redes, volúmenes anónimos o caché de build que no se usan. Antes de confirmar te dice qué va a borrar |
 | `/mute <minutos>` | Silencia las notificaciones durante X minutos. Sin minutos, eliges cuánto con botones |
-| `/schedule` | Menú para crear, editar y borrar tareas programadas |
+| `/schedule` | Tus tareas programadas, cada una con sus botones para editarla, ejecutarla en ese momento, desactivarla o borrarla |
 | `/settings` | Ajustes del bot: idioma, columnas, comprobación de actualizaciones, canal de notificaciones y **hosts de Docker** |
 | `/version` `/donate` `/donors` | Versión actual / donar / lista de donantes |
 
@@ -205,7 +205,7 @@ Casi todos funcionan de dos formas: escribe el comando solo (`/run`) y el bot te
 
 Si tus contenedores fueron creados con `docker compose`, el bot los reconoce automáticamente como un **proyecto** y los presenta agrupados.
 
-En comandos como `/run`, `/stop`, `/restart`, `/delete`, `/info` o `/compose` verás primero la lista de proyectos y, al pulsar uno, sus contenedores. En `/run` y `/stop` solo se ofrecen los servicios sobre los que la acción tiene sentido (parados y arrancados respectivamente), igual que ya indicaba el contador del botón del proyecto. Las acciones de inicio, parada, reinicio y borrado se pueden aplicar al **proyecto entero** o a un contenedor individual.
+En comandos como `/run`, `/stop`, `/restart`, `/delete`, `/info` o `/compose` verás la lista de proyectos; despliega uno para ver sus contenedores. En `/run` y `/stop` solo se ofrecen los servicios sobre los que la acción tiene sentido (parados y arrancados respectivamente), que son los que cuenta el número junto al proyecto. Las acciones de inicio, parada, reinicio y borrado se pueden aplicar al **proyecto entero** o a un contenedor individual.
 
 </details>
 
@@ -667,9 +667,9 @@ services:
 <details>
 <summary>🧩 He creado mis contenedores con docker-compose y aparecen agrupados, ¿puedo gestionar uno solo?</summary>
 
-Sí. Cuando entras en un proyecto verás cada contenedor por separado con su estado y podrás actuar sobre él individualmente, igual que sobre los contenedores standalone.
+Sí. Al desplegar un proyecto verás cada contenedor por separado con su estado y podrás actuar sobre él individualmente, igual que sobre los contenedores standalone.
 
-Las acciones globales (arrancar, parar, reiniciar o eliminar el proyecto entero) están disponibles como un botón adicional dentro del menú del proyecto.
+Las acciones globales (arrancar, parar, reiniciar o eliminar el proyecto entero) están disponibles como un botón más, debajo de sus contenedores.
 </details>
 
 <details>

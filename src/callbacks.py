@@ -106,20 +106,48 @@ def cb_compose(ctx):
 	params=('containerId',),
 )
 def cb_info(ctx):
-	core.info(ctx.containerId, ctx.containerName)
+	"""Picked from the list of containers, or back from its log."""
+	core.info(ctx.containerId, ctx.containerName, core.trail_below_info(ctx.chatId, ctx.messageId, ctx.containerId, ctx.containerName))
+
+# They leave their message themselves: a list in several pieces stays.
+@callback(name="open", params=("containerId",), keeps_message=True, once=True)
+def cb_open(ctx):
+	"""A container's /info, from its name in another screen."""
+	core.info(ctx.containerId, ctx.containerName, core.leave_for_name(ctx.chatId, ctx.messageId))
+
+# showProjectInfo is what the button of /info sent before, and may still be in a chat.
+@callback(name="showProjectInfo", params=("containerName",), keeps_message=True, once=True, project_arg=True)
+@callback(name="openProject", params=("containerName",), keeps_message=True, once=True, project_arg=True)
+def cb_openProject(ctx):
+	"""What is known of a project, from its name in /list or its button in /info."""
+	core.send_project_info(ctx.hostId, ctx.containerName, core.leave_for_name(ctx.chatId, ctx.messageId))
+
+@callback(name="hostUpdates", params=("value",), keeps_message=True, once=True)
+def cb_hostUpdates(ctx):
+	"""The updates waiting on a host, from their number in /list, which stays: they are a list of their own."""
+	core.send_host_updates(ctx.value)
 
 @callback(name="pickAgain", params=("action",))
 def cb_pickAgain(ctx):
-	"""Back from a container's log, or its files, to the list it was picked from."""
+	"""What pickFrom was before it said of which container."""
 	if ctx.action in core.PICKER_ACTIONS:
 		core.send_picker(ctx.action)
 	else:
 		core.dead_end(get_text("error_invalid_selection"), back=None)
 
+# Its container goes as a value: gone or not, what it goes back to is the list.
+@callback(name="pickFrom", params=("action", "value"))
+def cb_pickFrom(ctx):
+	"""Back from a container's log, or its files, to the list it was picked from, where it was."""
+	if ctx.action in core.PICKER_ACTIONS:
+		core.send_picker(ctx.action, host_id=core.ref_host(ctx.value), acted=[ctx.value])
+	else:
+		core.dead_end(get_text("error_invalid_selection"), back=None)
+
 @callback(name='infoBack')
 def cb_infoBack(ctx):
-	"""Back from a container's /info to the list it was picked from."""
-	core.send_picker("Info")
+	"""Back from a container's /info, or a project's, to the screen it was opened from."""
+	core.go_back(ctx.chatId, ctx.messageId)
 
 @callback(name="act", params=("value", "containerId"), keeps_message=True, once=True)
 def cb_act(ctx):
@@ -298,11 +326,11 @@ def cb_execBack(ctx):
 	"""Back from confirming a command to typing it."""
 	core.clear_command_cache(ctx.commandId)
 	# The list it was picked from went with the first question: asked again.
-	core.ask_command(ctx.userId, ctx.containerId, ctx.containerName, back_callback="execPicker")
+	core.ask_command(ctx.userId, ctx.containerId, ctx.containerName, back_callback=core.picker_again("Exec", ctx.containerId))
 
 @callback(name='execPicker')
 def cb_execPicker(ctx):
-	"""Back from typing a command to the list of containers."""
+	"""What the Back of typing a command sent before, which is now pickFrom."""
 	core.send_picker("Exec")
 
 # The Cancel of a question asked before it had a Back and a Close, which may
@@ -362,6 +390,7 @@ def cb_changeTag(ctx):
 	params=('containerId',),
 	keeps_message=True,
 	answer_immediately=False,
+	finds_container=False,
 )
 def cb_toggleUpdate(ctx):
 	with core.update_data_lock:
@@ -379,13 +408,12 @@ def cb_toggleUpdate(ctx):
 			selected.add(reference)
 		# The page the tapped button is on, which is the one being looked at.
 		page = core.page_of(containers, reference)
-		core.save_update_data(ctx.chatId, ctx.messageId, containers, selected, page)
-
-	markup = core.build_generic_keyboard(containers, selected, ctx.messageId, "Update", page)
+		# After marking all and unticking some, the rest is still what one tap ticked.
+		core.save_update_data(ctx.chatId, ctx.messageId, containers, selected, page, at_once=None if selected else False)
 
 	# Use synchronous edit for immediate feedback
 	try:
-		core.edit_message_reply_markup_sync(ctx.chatId, ctx.messageId, reply_markup=markup)
+		core.repaint_update_list(ctx.chatId, ctx.messageId, containers, selected, page)
 		# Answer callback without text (no annoying popup)
 		core.answer_callback_quietly(ctx.call.id)
 	except Exception as e:
@@ -422,13 +450,11 @@ def cb_toggleUpdateAll(ctx):
 			return
 		selected.update(cid for cid, _cname in containers)
 		page = core.load_update_page(ctx.chatId, ctx.messageId)
-		core.save_update_data(ctx.chatId, ctx.messageId, containers, selected, page)
-
-	markup = core.build_generic_keyboard(containers, selected, ctx.messageId, "Update", page)
+		core.save_update_data(ctx.chatId, ctx.messageId, containers, selected, page, at_once=True)
 
 	# Use synchronous edit for immediate feedback
 	try:
-		core.edit_message_reply_markup_sync(ctx.chatId, ctx.messageId, reply_markup=markup)
+		core.repaint_update_list(ctx.chatId, ctx.messageId, containers, selected, page)
 		# Answer callback without text (no annoying popup)
 		core.answer_callback_quietly(ctx.call.id)
 	except Exception as e:
@@ -451,12 +477,9 @@ def cb_pageUpdate(ctx):
 		page, _pages = core.update_keyboard_page(containers, ctx.value)
 		core.save_update_data(ctx.chatId, ctx.messageId, containers, selected, page)
 
-	markup = core.build_generic_keyboard(containers, selected, ctx.messageId, "Update", page)
 	try:
-		core.edit_message_reply_markup_sync(ctx.chatId, ctx.messageId, reply_markup=markup)
+		core.repaint_update_list(ctx.chatId, ctx.messageId, containers, selected, page)
 	except Exception as e:
-		# Tapping the counter repaints the same keyboard, which Telegram
-		# answers with "message is not modified". Nothing to report.
 		core.debug(f"Could not change the update list page: {e}")
 	core.answer_callback_quietly(ctx.call.id)
 
@@ -465,6 +488,7 @@ def cb_pageUpdate(ctx):
 	params=('originalMessageId',),
 )
 def cb_confirmUpdateSelected(ctx):
+	"""Asks before updating what was ticked in one tap. What was ticked one by one is updateTicked."""
 	core.confirm_update_selected(ctx.chatId, ctx.messageId)
 
 @callback(
@@ -478,20 +502,51 @@ def cb_updateEverything(ctx):
 		if not containers:
 			core.dead_end(get_text("update_list_expired"), back=None)
 			return
-		ticked = set(selected)
+		ticked, at_once = set(selected), core.list_ticked_at_once(ctx.chatId, ctx.messageId)
 		selected.update(cid for cid, _cname in containers)
 		core.save_update_data(ctx.chatId, ctx.messageId, containers, selected,
-							core.load_update_page(ctx.chatId, ctx.messageId))
+							core.load_update_page(ctx.chatId, ctx.messageId), at_once=True)
 	core.confirm_update_selected(ctx.chatId, ctx.messageId)
-	core.note_previous_selection(ctx.chatId, ctx.messageId, ticked)
+	core.note_previous_selection(ctx.chatId, ctx.messageId, ticked, at_once)
+
+# It leaves its message itself: with nothing ticked any more, it is painted again.
+@callback(name="updateTicked", params=("value",), keeps_message=True, once=True)
+def cb_updateTicked(ctx):
+	"""
+	Updates what is ticked in a list with no question, each having been chosen
+	already. Only the ones its button was for, which `value` stands for: with
+	others ticked meanwhile, by another administrator it can be, it is asked.
+	"""
+	taken = core.take_update_data(ctx.chatId, ctx.messageId, said=ctx.value, at_once=False)
+	if taken is None and core.repaint_if_nothing_ticked(ctx.chatId, ctx.messageId):
+		return
+	core.leave_screen(ctx.chatId, ctx.messageId)
+	if taken is None:
+		core.confirm_update_selected(ctx.chatId, ctx.messageId)
+		return
+	# What the list goes back to being if it is too old to be deleted.
+	core.keep_pressed_screen(ctx.chatId, ctx.messageId)
+	_update_taken(*taken)
+
+@callback(name="updateAsked", params=("originalMessageId", "value"))
+def cb_updateAsked(ctx):
+	"""The answer to the question of what to update: the ones it named, or it is asked again."""
+	taken = core.take_update_data(ctx.chatId, ctx.originalMessageId, said=ctx.value)
+	if taken is None:
+		core.confirm_update_selected(ctx.chatId, ctx.originalMessageId)
+		return
+	_update_taken(*taken)
 
 @callback(
 	name='updateSelected',
 	params=('originalMessageId',),
 )
 def cb_updateSelected(ctx):
+	"""What updateAsked was before it said which ones."""
 	# Taken, not read: a second tap on "confirm" finds nothing and runs nothing.
-	containers, selected = core.take_update_data(ctx.chatId, ctx.originalMessageId)
+	_update_taken(*core.take_update_data(ctx.chatId, ctx.originalMessageId))
+
+def _update_taken(containers, selected):
 	if not containers or not selected:
 		core.dead_end(get_text("update_list_expired"), back=None)
 		return
@@ -524,7 +579,7 @@ def cb_updateSelected(ctx):
 def cb_restartWholeProject(ctx):
 	worked = core.restart_compose_project(ctx.containerName, ctx.hostId)
 	if ctx.multiAction:
-		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, worked, pressed=ctx.multiAction)
+		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, worked, pressed=ctx.multiAction, project=ctx.containerName)
 
 @callback(
 	name='runWholeProject',
@@ -535,7 +590,7 @@ def cb_restartWholeProject(ctx):
 def cb_runWholeProject(ctx):
 	worked = core.run_compose_project(ctx.containerName, ctx.hostId)
 	if ctx.multiAction:
-		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, worked, pressed=ctx.multiAction)
+		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, worked, pressed=ctx.multiAction, project=ctx.containerName)
 
 @callback(
 	name='stopWholeProject',
@@ -546,72 +601,7 @@ def cb_runWholeProject(ctx):
 def cb_stopWholeProject(ctx):
 	worked = core.stop_compose_project(ctx.containerName, ctx.hostId)
 	if ctx.multiAction:
-		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, worked, pressed=ctx.multiAction)
-
-@callback(
-	name='enterComposeProject',
-	params=('containerName',),
-	keeps_message=True,
-	project_arg=True,
-)
-def cb_enterComposeProject(ctx):
-	project_name = ctx.containerName
-	project_info = core.project_on(ctx.hostId, project_name)
-
-	if not project_info:
-		core.dead_end(f'{core.host_label(ctx.hostId)}{get_text("error_project_not_found", html.escape(str(project_name)))}')
-		return
-
-	# Build Level 2 keyboard
-	markup = InlineKeyboardMarkup(row_width=core.button_columns())
-	botones = []
-
-	# Add individual container buttons (sorted by status and service name)
-	for service_name, container in core.project_containers_in_order(project_info):
-		status_emoji = core.get_status_emoji(container.status, container.name, container, ctx.hostId)
-		botones.append(buttons.container_button(
-			status_emoji, service_name, f"compose|{core.container_ref(ctx.hostId, container)}"))
-
-	markup.add(*botones)
-
-	# Back and close, in one row, as inside a project of any other command:
-	# with only a way back, closing meant going back to the list first.
-	core._add_navigation(markup, "backToComposeLevel1")
-
-	# Save container cache for this project
-	core.save_container_cache(ctx.chatId, ctx.messageId, project_info.containers, ctx.hostId)
-
-	core.edit_message_text(
-		f'{core.host_label(ctx.hostId)}{core.command_title("compose")}\n{get_text("select_container_from_project", html.escape(str(project_name)))}',
-		ctx.chatId,
-		ctx.messageId,
-		reply_markup=markup
-	)
-
-@callback(
-	name='showProjectInfo',
-	params=('containerName',),
-	keeps_message=True,
-	project_arg=True,
-)
-def cb_showProjectInfo(ctx):
-	project_name = ctx.containerName
-
-	# Get formatted project info
-	info_text = core.manager(ctx.hostId).get_project_info_formatted(project_name)
-
-	# Back to the project it is the info of, whose services are one tap from
-	# here; with only a way to close, the next one meant /info all over again.
-	markup = InlineKeyboardMarkup(row_width=1)
-	project_hash = core.register_project_hash(project_name, ctx.hostId)
-	core._add_navigation(markup, f"enterInfoProject|{project_hash}")
-
-	core.edit_message_text(
-		info_text,
-		ctx.chatId,
-		ctx.messageId,
-		reply_markup=markup
-	)
+		core.refresh_multi_action_menu(ctx.chatId, ctx.messageId, worked, pressed=ctx.multiAction, project=ctx.containerName)
 
 @callback(
 	name='confirmDeleteWholeProject',
@@ -633,15 +623,12 @@ def cb_confirmDeleteWholeProject(ctx):
 	settings_note = (get_text("confirm_delete_settings")
 					 if any(store.has_container_settings(ctx.hostId, c.name) for c in going) else "")
 	project_hash = core.register_project_hash(project_name, ctx.hostId)
-	markup = core.create_confirm_keyboard(f"deleteWholeProject|{project_hash}", "button_confirm_delete",
-										back_callback=f"enterDeleteProject|{project_hash}", style=buttons.RED)
-	core.edit_message_text(
-		f'{core.host_label(ctx.hostId)}'
-		f'{get_text("confirm_delete_project", html.escape(str(project_name)), container_count)}{settings_note}',
-		ctx.chatId,
-		ctx.messageId,
-		reply_markup=markup
-	)
+	# On the list it was pressed on, which is where its Back returns.
+	core.leave_screen(ctx.chatId, ctx.messageId)
+	core.send_message(
+		message=f'{core.host_label(ctx.hostId)}'
+				f'{get_text("confirm_delete_project", html.escape(str(project_name)), container_count)}{settings_note}',
+		reply_markup=core.create_confirm_keyboard(f"deleteWholeProject|{project_hash}", "button_confirm_delete", style=buttons.RED))
 
 @callback(
 	name='deleteWholeProject',
@@ -956,12 +943,15 @@ def cb_settingsSetColumns(ctx):
 		core.warning(f"Ignored invalid button column count: {ctx.value}")
 	core.render_settings(ctx.chatId, ctx.messageId)
 
-@callback(
-	name='settingsUpdateWhen',
-	keeps_message=True,
-)
+# When to check had three screens of its own, whose buttons may still be in a chat.
+@callback(name="settingsUpdateWhen", keeps_message=True)
+@callback(name="settingsUpdateIntervalPick", keeps_message=True)
 def cb_settingsUpdateWhen(ctx):
-	core.render_settings(ctx.chatId, ctx.messageId, "update_when")
+	core.render_settings(ctx.chatId, ctx.messageId, "updates")
+
+@callback(name="settingsUpdateTimePick", keeps_message=True)
+def cb_settingsUpdateTimePick(ctx):
+	core.render_settings(ctx.chatId, ctx.messageId, "updates:times")
 
 @callback(
 	name='settingsUpdateEvery',
@@ -969,13 +959,6 @@ def cb_settingsUpdateWhen(ctx):
 )
 def cb_settingsUpdateEvery(ctx):
 	core.choose_update_interval(ctx.chatId, ctx.messageId)
-
-@callback(
-	name='settingsUpdateIntervalPick',
-	keeps_message=True,
-)
-def cb_settingsUpdateIntervalPick(ctx):
-	core.render_settings(ctx.chatId, ctx.messageId, "update_interval_pick")
 
 @callback(
 	name='settingsUpdateIntervalSet',
@@ -989,7 +972,7 @@ def cb_settingsUpdateIntervalSet(ctx):
 	name='settingsAskInterval',
 )
 def cb_settingsAskInterval(ctx):
-	core.ask_text_input(ctx.userId, "check_update_every_hours", "settings_ask_interval", back_to="update_when", asked_from="update_interval_pick")
+	core.ask_text_input(ctx.userId, "check_update_every_hours", "settings_ask_interval", back_to="updates:interval")
 
 @callback(
 	name='settingsUpdateAtTimes',
@@ -997,13 +980,6 @@ def cb_settingsAskInterval(ctx):
 )
 def cb_settingsUpdateAtTimes(ctx):
 	core.choose_update_times(ctx.chatId, ctx.messageId)
-
-@callback(
-	name='settingsUpdateTimePick',
-	keeps_message=True,
-)
-def cb_settingsUpdateTimePick(ctx):
-	core.render_settings(ctx.chatId, ctx.messageId, "update_time_pick")
 
 @callback(
 	name='settingsUpdateTimeToggle',
@@ -1067,7 +1043,8 @@ def cb_startMenu(ctx):
 	keeps_message=True,
 )
 def cb_startCategory(ctx):
-	core.render_start_category(ctx.chatId, ctx.messageId, ctx.value)
+	"""Back from a command to the menu, with the category it is in unfolded."""
+	core.render_start_menu(ctx.chatId, ctx.messageId, ctx.value)
 
 @callback(
 	name='startCommand',
@@ -1096,13 +1073,9 @@ def cb_startCommand(ctx):
 # a Compose project, and one that comes back out. Written by hand that was 22
 # callbacks with two distinct bodies between them, each needing entries in
 # several registries, so adding an action meant ten edits across two files.
-#
-# Compose is the exception and stays hand-written below: the generic keyboard
-# builder redirects a stopped container's button to `run`, which for /compose
-# would start the container instead of showing its compose file.
 PROJECT_NAVIGATION_ACTIONS = (
 	"Run", "Stop", "Restart", "Delete", "Exec",
-	"Logs", "Logfile", "Info", "CheckUpdate", "ChangeTag",
+	"Logs", "Logfile", "Info", "Compose", "CheckUpdate", "ChangeTag",
 )
 
 # The actions whose menus stay open for multi-selection, and so have to keep
@@ -1140,15 +1113,6 @@ def register_project_navigation(action):
 
 for _action in PROJECT_NAVIGATION_ACTIONS:
 	register_project_navigation(_action)
-
-
-def _back_to_compose_level1(ctx):
-	"""Compose has no generated enter, but its way back is everyone else's."""
-	host_id = core.message_host(ctx.chatId, ctx.messageId) or ctx.hostId
-	core.render_level1("Compose", ctx.chatId, ctx.messageId, host_id)
-
-
-register_callback("backToComposeLevel1", _back_to_compose_level1, keeps_message=True)
 
 
 @callback(name="pickHosts", params=("action",), keeps_message=True)

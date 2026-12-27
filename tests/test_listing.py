@@ -418,24 +418,18 @@ def test_container_named_matches_exactly_from_the_list():
 	assert not daemon.inspects()
 
 
-def test_the_update_emoji_of_a_service_is_one_request():
+def test_checking_for_updates_lists_a_host_with_one_request():
+	"""Whether each has one waiting is in the list already: asked by name, a project of ten over ssh:// was ten more trips."""
 	dcb, _store, _root = harness.load_bot()
-	daemon = FakeDaemon([entry(1, "plex"), entry(2, "sonarr", moved=True)])
-	original = dcb.manager
-	dcb.manager = lambda host_id=None: dcb.DockerManager("h_local", client=FakeClient(daemon))
+	labels = {"com.docker.compose.project": "media"}
+	daemon = FakeDaemon([entry(1, "plex", labels=labels), entry(2, "sonarr", labels=labels), entry(3, "web")])
 	dcb.save_container_update_status("nginx:1.27", "sonarr", True, "h_local")
 	try:
-		assert dcb.get_update_emoji("plex", "h_local") == "✅"
-		assert daemon.calls == [("list", True, {"name": "plex"})], daemon.calls
-		daemon.calls.clear()
-		# Pending, and its tag moved on: the list plus the one inspect that says the image.
-		assert dcb.get_update_emoji("sonarr", "h_local") == "⬆️"
-		assert daemon.calls == [("list", True, {"name": "sonarr"}), ("inspect", "02" * 32)], daemon.calls
-		daemon.calls.clear()
-		assert dcb.get_update_emoji("radarr", "h_local") == "✅"
-		assert not daemon.inspects()
+		containers = container_listing.list_containers(FakeClient(daemon), all=True)
+		text, markup, _listed = dcb.picker_screen(containers, "CheckUpdate", host_id="h_local")
+		assert harness.keyboard_labels(dcb.buttons.plain_markup(text, markup))[:2] == ["media · 🟢 plex", "media · ⬆️ sonarr"], text
+		assert daemon.calls == [("list", True, None)], daemon.calls
 	finally:
-		dcb.manager = original
 		_store.forget_update_status("h_local", "sonarr")
 
 

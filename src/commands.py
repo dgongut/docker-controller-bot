@@ -22,11 +22,10 @@ from core import (
 	VERSION, ask_command, ask_mute,
 	change_tag_container, command_title,
 	compose, confirm_delete, create_simple_keyboard,
-	display_all_hosts, send_split_message,
 	info, log_file, logs, say_all_updated,
 	mute, print_donors, restart,
 	run,
-	send_message, send_settings_menu,
+	send_list, send_message, send_settings_menu,
 	send_ports_menu,
 	stop, pending_updates, send_update_list,
 )
@@ -41,10 +40,7 @@ from core import (
 # container, which is always the case for a button press.
 
 def cmd_list(user_id=None, chat_id=None, container_id=None, container_name=None, argument=None):
-	# Twelve hosts' worth of containers do not fit one message. The close
-	# button goes on the last piece, and takes the others with it.
-	send_split_message(display_all_hosts(comando="/list"),
-					reply_markup=create_simple_keyboard("button_close"))
+	send_list()
 
 def cmd_run(user_id=None, chat_id=None, container_id=None, container_name=None, argument=None):
 	if container_id:

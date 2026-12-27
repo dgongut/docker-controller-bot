@@ -22,7 +22,6 @@ import docker
 import formatting
 import host_registry
 import schedules
-from docker_compose_manager import ComposeProjectInfo
 
 NOW = time.time()
 LOCAL, NAS, PAUSED = "h_local", "h_nas", "h_pi"
@@ -100,7 +99,7 @@ def found_updates(updates):
 
 def updates_list(updates, ticked=0):
 	pairs = found_updates(updates)
-	return dcb.available_updates_text(pairs), dcb.build_generic_keyboard(pairs, {ref for ref, _name in pairs[:ticked]}, None, "Update")
+	return dcb.update_list_screen(pairs, {ref for ref, _name in pairs[:ticked]})
 
 
 def updated(updates):
@@ -138,7 +137,7 @@ def container_info(words):
 		"ports": ["8096 → 8096/tcp"], "networks": [("media", "172.20.0.4")], "mounts": [("/srv/jellyfin", "/config", False)],
 	}
 	markup = dcb.info_markup(dcb.make_ref(LOCAL, info["short_id"]), True, False, (None, None, "auto"), ("problems", None, "none"),
-								image=info["image"], status=info["status"])
+								status=info["status"])
 	return formatting.render_container_info(info), markup
 
 
@@ -152,10 +151,9 @@ def sent_by(send, *args, **kwargs):
 
 
 def project_menu():
-	project = [one for one in FLEET if one.labels.get("com.docker.compose.project") == "immich"]
-	with standing_in(project_on=lambda host, name: ComposeProjectInfo(name, project)):
-		markup, text = dcb.build_project_level2_menu("Stop", "immich", 1, 1, host_id=LOCAL)
-	return text, markup
+	"""The same list, with a project unfolded."""
+	text, markup, _listed = dcb.picker_screen(FLEET, "Stop", host_id=LOCAL)
+	return text.replace("<details><summary>📦 immich", "<details open><summary>📦 immich"), markup
 
 
 def scheduled_task(words):
@@ -168,7 +166,7 @@ def scheduled_task(words):
 	# At three, for a clock that says 9:41.
 	runs[str(task["id"])]["at"] = NOW - 6.7 * 3600
 	store.state_set("schedule_runs", runs)
-	return sent_by(schedules.send_task, task)
+	return sent_by(schedules.send_menu)
 
 
 def when_to_run(words, *picked):
@@ -212,7 +210,8 @@ def screens(language):
 	shown["info"] = container_info(words)
 	with standing_in(hosts_with_containers=lambda *a, **kw: [({"id": LOCAL}, None, FLEET), ({"id": NAS}, None, ON_THE_NAS)],
 						containers_by_host=lambda: {LOCAL: len(FLEET), NAS: len(ON_THE_NAS)}):
-		shown["start"] = dcb.build_start_menu()
+		# With the shortest category open, as on coming back from it: the image is one of three, side by side.
+		shown["start"] = dcb.build_start_menu("automation")
 		shown["hosts"] = dcb.build_settings_hosts()
 	return {name: buttons.rich_html(*screen) for name, screen in shown.items()}
 

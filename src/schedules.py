@@ -285,7 +285,7 @@ def state_rows(task):
 	return rows
 
 
-def task_rows(task, skip=()):
+def task_rows(task, skip=(), brief=False):
 	"""
 	A row of a table per field the task has, in the order they are asked.
 
@@ -293,7 +293,10 @@ def task_rows(task, skip=()):
 	draw it each their own way, and a change reached one of them and not the
 	others. A half-made task draws what it has so far. The host is left out
 	with a single host, where it says nothing, unless it no longer exists.
+	`brief` is for where there are more tasks: only the start of a long command.
 	"""
+	if brief and len(task.get("command") or "") > core.EXEC_COMMAND_SHOWN:
+		task = dict(task, command=task["command"][:core.EXEC_COMMAND_SHOWN] + "…")
 	rows = []
 	for field in fields_in_order(task.get("action")):
 		if field in skip or task.get(field) is None:
@@ -325,28 +328,22 @@ def button(text_key, data, style=None):
 	return InlineKeyboardButton(get_text(text_key), callback_data=data, style=style)
 
 
-def add_page(markup, buttons, page, page_data, row_width=1):
+def add_page(markup, shown, page, page_data, row_width=1):
 	"""
-	Adds one page of `buttons` to `markup`, and the arrows to the others.
+	Adds one page of the buttons `shown` to `markup`, and the arrows to the others.
 
 	Telegram refuses a keyboard of more than a hundred buttons, and with it
-	the whole message: a list too long for one page was the only way into the
-	tasks, or the only way to pick a container, and it never arrived.
+	the whole message: a list too long for one page was the only way to pick a
+	container, and it never arrived.
 	`page_data(n)` is what the arrow to page n sends.
 	"""
-	page, pages = core.update_keyboard_page(buttons, page)
+	page, pages = core.update_keyboard_page(shown, page)
 	size = core.UPDATE_KEYBOARD_PAGE_SIZE
-	shown = buttons[page * size:(page + 1) * size]
+	shown = shown[page * size:(page + 1) * size]
 	for start in range(0, len(shown), row_width):
 		markup.row(*shown[start:start + row_width])
 	if pages > 1:
-		arrows = []
-		if page > 0:
-			arrows.append(InlineKeyboardButton("◀️", callback_data=page_data(page - 1)))
-		arrows.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data=page_data(page)))
-		if page < pages - 1:
-			arrows.append(InlineKeyboardButton("▶️", callback_data=page_data(page + 1)))
-		markup.row(*arrows)
+		markup.row(*buttons.page_row(page, pages, page_data))
 
 
 def refuse(message):
@@ -354,51 +351,33 @@ def refuse(message):
 	return core.dead_end(message, back="schedMenu")
 
 
+def menu_buttons(number, task):
+	"""What can be done with a task from the menu, under it there."""
+	about = lambda action, *more: "|".join((action, str(task["id"]), *more))
+	return "\n".join(buttons.row(pressed, about=number) for pressed in (
+		(button("schedule_button_edit", about("schedOpen")), button("schedule_button_run_now", about("schedMenuRun"))),
+		(button("schedule_button_disable", about("schedMenuSwitch", "off"), buttons.RED) if task["enabled"]
+			else button("schedule_button_enable", about("schedMenuSwitch", "on"), buttons.GREEN),
+			button("schedule_button_delete", about("schedDelete"), buttons.RED))))
+
+
 def send_menu():
-	"""The /schedule menu: every task, and what can be done with them."""
+	"""The /schedule menu: every task, each with what can be done with it."""
 	tasks = core.schedule_manager.all()
 	parts = [get_text("schedule_menu_title")]
 	if tasks:
 		for number, task in enumerate(tasks, 1):
-			parts.append(f"{title(f'{number}. ' + html.escape(task['name']), 3)}\n{table(state_rows(task) + task_rows(task, skip=('name',)))}")
+			parts.append(f"{title(f'{number}. ' + html.escape(task['name']), 3)}\n{table(state_rows(task) + task_rows(task, skip=('name',), brief=True))}\n{menu_buttons(number, task)}")
+		parts[-1] += "\n<hr/>"
 	else:
 		parts.append(get_text("schedule_no_schedules"))
 
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(button("schedule_button_add", "schedAdd"))
-	if tasks:
-		markup.add(button("schedule_button_edit", "schedPick|edit"),
-					button("schedule_button_delete", "schedPick|delete", buttons.RED))
 	markup.add(button("button_close", "cerrar"))
 	# Split like any long listing: past 4096 characters, about twenty tasks,
 	# Telegram refused the menu and with it the only way to manage them.
 	core.send_split_message("\n\n".join(parts), reply_markup=markup)
-
-
-# Where a press in each list takes the task it names.
-PICK_TARGETS = {"edit": "schedOpen", "delete": "schedDelete"}
-
-
-def pick_markup(purpose, page=0):
-	markup = InlineKeyboardMarkup()
-	# To delete, all red. To edit, whether each one is on.
-	numbered = [buttons.state_button(str(number), purpose != "delete" and task["enabled"], f"{PICK_TARGETS[purpose]}|{task['id']}")
-				for number, task in enumerate(core.schedule_manager.all(), 1)]
-	add_page(markup, numbered, page, lambda n: f"schedPickPage|{purpose}|{n}", row_width=5)
-	# Back to the menu it was opened from. With only a way to close, the Back a
-	# screen opened from /start is given went past the menu, to /start itself.
-	return core._add_navigation(markup, "schedMenu")
-
-
-def send_pick_list(purpose):
-	"""The numbered list to choose a task from, to edit or to delete it."""
-	tasks = core.schedule_manager.all()
-	if not tasks:
-		refuse(get_text("schedule_no_schedules"))
-		return
-	header = get_text("schedule_select_to_edit" if purpose == "edit" else "schedule_select_to_delete")
-	names = "\n".join(f"<b>{number}.</b> {html.escape(task['name'])}" for number, task in enumerate(tasks, 1))
-	core.send_split_message(f"{header}\n{names}", reply_markup=pick_markup(purpose))
 
 
 def send_task(task):
@@ -415,15 +394,15 @@ def send_task(task):
 		markup.add(button("schedule_button_disable", f"schedSwitch|{task['id']}|off", buttons.RED))
 	else:
 		markup.add(button("schedule_button_enable", f"schedSwitch|{task['id']}|on", buttons.GREEN))
-	# Back to the list the task was picked from, one step, as every other Back.
-	# With only a way to close, the Back of a screen opened from /start took
-	# its place, and that one goes all the way to /start: two screens too far.
-	core._add_navigation(markup, "schedPick|edit")
+	# Back to the menu, one step, as every other Back. With only a way to
+	# close, the Back of a screen opened from /start took its place, and that
+	# one goes all the way to /start: two screens too far.
+	core._add_navigation(markup, "schedMenu")
 	core.send_message(message=f"{text}{last_run_log(task)}\n{get_text('schedule_edit_what')}", reply_markup=markup)
 
 
-def switch(task, enable):
-	"""Switches a task on or off, and shows it again."""
+def switch(task, enable, show):
+	"""Switches a task on or off, and shows again, with `show`, the screen it was pressed on."""
 	if enable and host_missing(task):
 		# Its next firing would only switch it off again. It has to be moved
 		# first, so its details come back with the button that does it.
@@ -437,12 +416,12 @@ def switch(task, enable):
 		refuse(get_text("error_invalid_selection"))
 		return
 	core.send_message(message=get_text("schedule_enabled" if enable else "schedule_disabled", html.escape(task["name"])))
-	send_task(task)
+	show(task)
 
 
 def ask_delete(task):
 	"""Asks before deleting: a cron and a command typed long ago are not easily written again."""
-	markup = core.create_confirm_keyboard(f"schedDeleteYes|{task['id']}", back_callback="schedPick|delete", style=buttons.RED)
+	markup = core.create_confirm_keyboard(f"schedDeleteYes|{task['id']}", back_callback="schedMenu", style=buttons.RED)
 	core.send_message(message=get_text("schedule_delete_confirm", html.escape(task["name"])), reply_markup=markup)
 
 
@@ -878,18 +857,12 @@ def cb_schedMenu(ctx):
 	send_menu()
 
 
+# The list to choose a task from, before each had its buttons in the menu. One
+# may still be in a chat.
+@callback(name="schedPickPage", params=("field", "value"))
 @callback(name="schedPick", params=("field",))
 def cb_schedPick(ctx):
-	if ctx.field not in PICK_TARGETS:
-		refuse(get_text("error_invalid_selection"))
-		return
-	send_pick_list(ctx.field)
-
-
-@callback(name="schedPickPage", params=("field", "value"), keeps_message=True)
-def cb_schedPickPage(ctx):
-	if ctx.field in PICK_TARGETS:
-		core.edit_message_reply_markup(ctx.chatId, ctx.messageId, pick_markup(ctx.field, ctx.value))
+	send_menu()
 
 
 @callback(name="schedOpen", params=("scheduleId",))
@@ -915,7 +888,22 @@ def cb_schedField(ctx):
 def cb_schedSwitch(ctx):
 	task = pressed_task(ctx)
 	if task and ctx.value in ("on", "off"):
-		switch(task, ctx.value == "on")
+		switch(task, ctx.value == "on", send_task)
+
+
+@callback(name="schedMenuSwitch", params=("scheduleId", "value"))
+def cb_schedMenuSwitch(ctx):
+	task = pressed_task(ctx)
+	if task and ctx.value in ("on", "off"):
+		switch(task, ctx.value == "on", lambda _task: send_menu())
+
+
+@callback(name="schedMenuRun", params=("scheduleId",))
+def cb_schedMenuRun(ctx):
+	task = pressed_task(ctx)
+	if task:
+		scheduler.run_task(task, pressed=True)
+		send_menu()
 
 
 @callback(name="schedRun", params=("scheduleId",))

@@ -17,15 +17,21 @@ A button's color says something, it is not decoration:
 			where there are three: told only of problems, or of new versions
 	none	everything else, containers among them: see container_button
 
+A text can have buttons of its own too, written in it as one more tag: a name
+that opens what it names, link(), and a row of them between two of its parts,
+row(). They go where they are written, and come back with the text.
+
 It knows nothing of the core, which imports it.
 """
 
 import html
 import re
 
-from telebot.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument, InputRichMessage, InputRichMessageMedia
+from telebot.types import CopyTextButton, DisabledButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument, InputRichMessage, InputRichMessageMedia
 
 GREEN, RED, BLUE = "success", "danger", "primary"
+# Of a button that reads as a link, with no border: only for link().
+LINK = "link"
 
 
 # ============================================================================
@@ -58,6 +64,87 @@ def container_button(icon, name, callback_data):
 	and red does not read as containers, and their icons say more than two.
 	"""
 	return InlineKeyboardButton(f"{icon} {name}", callback_data=callback_data)
+
+
+def disabled_button(text):
+	"""One that only says something: it cannot be pressed."""
+	return InlineKeyboardButton(text, disabled=DisabledButton())
+
+
+def page_row(page, pages, callback_data):
+	"""The row that goes from a page to the others: `callback_data(n)` is what opens page n."""
+	arrow = lambda icon, to: InlineKeyboardButton(icon, callback_data=callback_data(to))
+	return (([arrow("◀️", page - 1)] if page > 0 else []) + [disabled_button(f"{page + 1}/{pages}")]
+			+ ([arrow("▶️", page + 1)] if page < pages - 1 else []))
+
+
+# ============================================================================
+# BUTTONS IN A TEXT
+# ============================================================================
+
+def _tag(button):
+	"""A button, in the HTML of rich messages."""
+	style = f' style="{button.style}"' if button.style else ""
+	if button.callback_data:
+		does = f'type="callback_data"{style} data="{html.escape(button.callback_data)}"'
+	elif button.copy_text:
+		does = f'type="copy_text"{style} text="{html.escape(button.copy_text.text)}"'
+	else:
+		does = f'type="disabled"{style}'
+	return f"<tg-button {does}>{html.escape(button.text)}</tg-button>"
+
+
+def link(text, callback_data):
+	"""A name in a text, in a list or in a table, that opens something. `text` as it is, not in HTML yet."""
+	return _tag(InlineKeyboardButton(str(text), callback_data=callback_data, style=LINK))
+
+
+def row(buttons, about=None):
+	"""
+	A row of buttons between two parts of a text. `about` is what they are
+	about when only what is above them says so, for where they cannot be there:
+	under a plain message, they are all together.
+	"""
+	about = f' about="{html.escape(str(about))}"' if about is not None else ""
+	return f"<tg-button-row{about}>{''.join(map(_tag, buttons))}</tg-button-row>"
+
+
+def rows(buttons, columns, about=None):
+	"""Several, with as many buttons in each as `columns` says, a line each."""
+	return "\n".join(row(buttons[start:start + columns], about) for start in range(0, len(buttons), columns))
+
+
+_ROW = re.compile(r'<tg-button-row(?: about="([^"]*)")?>(.*?)</tg-button-row>', re.DOTALL)
+_BUTTON = re.compile(r"<tg-button ([^>]*)>(.*?)</tg-button>", re.DOTALL)
+
+
+# A part that unfolds, up to the first that ends: none has another inside.
+_FOLDED = re.compile(r"<details(?: open)?>(<summary>.*?</summary>.*?</details>)", re.DOTALL)
+
+
+def without_buttons(text):
+	"""
+	A text with none of its buttons: a row of them goes, and with it the part
+	that unfolded to nothing else, and a name that opened something is only a name.
+	"""
+	text = _BUTTON.sub(r"\2", re.sub(rf"\n?{_ROW.pattern}", "", text or "", flags=re.DOTALL))
+	return re.sub(r"\n?<details(?: open)?><summary>(?:(?!</summary>).)*</summary>\s*</details>", "", text, flags=re.DOTALL)
+
+
+def opened_at(text, callback_data):
+	"""A text with the part that has this button unfolded, as whoever pressed it had it."""
+	if not text or not callback_data:
+		return text
+	pressed = f'data="{html.escape(callback_data)}"'
+	return _FOLDED.sub(lambda part: f"<details open>{part.group(1)}" if pressed in part.group(1) else part.group(0), text)
+
+
+def length(text):
+	"""
+	How long a text is for whoever reads it: what its buttons say counts, and
+	what they send does not. A `&` is one character, however it is written.
+	"""
+	return len(html.unescape(re.sub(r"</?tg-button[^>]*>", "", text)))
 
 
 # ============================================================================
@@ -94,9 +181,9 @@ def _spaces_kept(line):
 # a line for each item of a list and each row of a table, so that a long one
 # can be cut between two, and a <br> for a break inside.
 FILE = '<tg-document src="tg://document?id=file"></tg-document>'
-_BLOCK = re.compile(rf"<(pre|h[1-6]|ul|table|details|footer|blockquote)>.*?</\1>|<hr/>|{re.escape(FILE)}", re.DOTALL)
-_ONLY_RICH = re.compile(r"<(?:h[1-6]|ul|table|details|footer|hr/)>")
-_DETAILS = re.compile(r"<details><summary>(.*?)</summary>(.*)</details>", re.DOTALL)
+_BLOCK = re.compile(rf"<(pre|h[1-6]|ul|table|details|footer|blockquote)(?: open)?>.*?</\1>|<tg-button-row[^>]*>.*?</tg-button-row>|<hr/>|{re.escape(FILE)}", re.DOTALL)
+_ONLY_RICH = re.compile(r"<(?:(?:h[1-6]|ul|table|details(?: open)?|footer|hr/)>|tg-button)")
+_DETAILS = re.compile(r"<details( open)?><summary>(.*?)</summary>(.*)</details>", re.DOTALL)
 # The host a message is about is written before it, and always shown in the same
 # place: on a line of its own, under the title or the sentence that opens it.
 _HOST_FIRST = re.compile(r"\A(🖥️ <b>[^<]*</b>) · ([^\n]+)")
@@ -129,14 +216,16 @@ def _paragraphs(text):
 
 def _block(name, source):
 	if name == "details":
-		summary, content = _DETAILS.fullmatch(source).groups()
-		return f"<details><summary>{summary}</summary>{_blocks(content)}</details>"
+		opened, summary, content = _DETAILS.fullmatch(source).groups()
+		return f"<details{opened or ''}><summary>{summary}</summary>{_blocks(content)}</details>"
 	if name in ("ul", "table"):
 		# Every cell to the left, headers too, which go centered by themselves.
 		source = re.sub(r"\n\s*", "", source).replace("<table>", "<table striped compact>")
 		return re.sub(r"<(t[hd])>", r'<\1 align="left">', source)
 	if name == "blockquote":
 		source = _quote(source)
+	if source.startswith("<tg-button-row"):
+		return re.sub(r"\A<[^>]*>", "<tg-button-row>", source)
 	return source if name in (None, "pre") else source.replace("\n", "<br>")
 
 
@@ -150,17 +239,9 @@ def _blocks(text):
 
 
 def rich_html(text, markup=None):
-	"""A screen in the HTML of rich messages: the text, and its buttons under it."""
-	parts = [_blocks(_arranged(text))]
-	for row in filter(None, markup.keyboard if goes_inside(markup) else ()):
-		parts.append("<tg-button-row>")
-		for button in row:
-			style = f' style="{button.style}"' if button.style else ""
-			does = (f'type="callback_data"{style} data="{html.escape(button.callback_data)}"' if button.callback_data
-					else f'type="copy_text"{style} text="{html.escape(button.copy_text.text)}"')
-			parts.append(f'<tg-button {does}>{html.escape(button.text)}</tg-button>')
-		parts.append("</tg-button-row>")
-	return "".join(parts)
+	"""A screen in the HTML of rich messages: the text, with the buttons it has, and the others under it."""
+	under = filter(None, markup.keyboard if goes_inside(markup) else ())
+	return _blocks(_arranged(text)) + "".join(map(row, under))
 
 
 def rich_message(text, markup=None, file=None):
@@ -181,7 +262,7 @@ def _plain_block(match):
 	if name == "blockquote":
 		return _quote(source)
 	if name == "details":
-		summary, content = _DETAILS.fullmatch(source).groups()
+		_opened, summary, content = _DETAILS.fullmatch(source).groups()
 		return f"{_plain_title(summary)}\n{plain_html(content.strip())}"
 	if name == "ul":
 		return "\n".join("• " + item.replace("<br>", "\n   ") for item in re.findall(r"<li>(.*?)</li>", source, re.DOTALL))
@@ -201,15 +282,63 @@ def _plain_title(text):
 def plain_html(text):
 	"""
 	The same text for a message with no blocks: where Telegram refuses a rich
-	one, and under a file.
+	one, and under a file. Without its buttons: see plain_markup.
 	"""
-	return _BLOCK.sub(_plain_block, _arranged(text)).replace("<br>", "\n")
+	return _BLOCK.sub(_plain_block, _arranged(without_buttons(text))).replace("<br>", "\n")
+
+
+# The most buttons Telegram takes under a message. Inside one it takes more:
+# four hundred, the most it has been tried with.
+KEYBOARD_MAX = 100
+
+
+def _button(text, does):
+	"""A button from what it does: `callback_data`, `copy_text`, `disabled`, and its `style`. None for any other."""
+	if does.get("callback_data"):
+		return InlineKeyboardButton(text, callback_data=does["callback_data"], style=does.get("style"))
+	if does.get("copy_text"):
+		return copy_button(text, does["copy_text"])
+	return disabled_button(text) if "disabled" in does else None
+
+
+def _written(source):
+	"""The buttons of a row as row() writes them."""
+	for attributes, text in _BUTTON.findall(source):
+		has = {name: html.unescape(value) for name, value in re.findall(r'([a-z]+)="([^"]*)"', attributes)}
+		yield _button(html.unescape(text), {has["type"]: has.get("data") or has.get("text"), "style": has.get("style")})
+
+
+def plain_markup(text, markup=None):
+	"""
+	The buttons of a plain message: the rows its text would have had inside,
+	and then its own. The names that open something are left as names.
+	"""
+	inside = []
+	for about, source in _ROW.findall(text or ""):
+		if about:
+			# On a line of its own: with what it is about, two do not fit in one.
+			for button in _written(source):
+				button.text = f"{html.unescape(about)} · {button.text}"
+				inside.append([button])
+		else:
+			inside.append(list(_written(source)))
+	if not inside:
+		return markup
+	under = [row for row in getattr(markup, "keyboard", None) or [] if row]
+	room = KEYBOARD_MAX - sum(map(len, under))
+	kept = []
+	for buttons in inside:
+		room -= len(buttons)
+		if room < 0:
+			break
+		kept.append(buttons)
+	return InlineKeyboardMarkup(keyboard=kept + under)
 
 
 def goes_inside(markup):
-	"""Whether a message has buttons to carry inside. Without them it is a plain one."""
+	"""Whether a message has buttons to carry under its text, and inside. Without them it is a plain one."""
 	return (isinstance(markup, InlineKeyboardMarkup) and any(markup.keyboard)
-			and all(button.callback_data or button.copy_text for row in markup.keyboard for button in row))
+			and all(button.callback_data or button.copy_text or button.disabled for row in markup.keyboard for button in row))
 
 
 # ============================================================================
@@ -225,6 +354,9 @@ def _text_html(text):
 		return html.escape(text, quote=False)
 	if isinstance(text, list):
 		return "".join(_text_html(part) for part in text)
+	if text.get("type") == "button":
+		button = _received_button(text.get("button") or {})
+		return _tag(button) if button else ""
 	inner = _text_html(text.get("text") or "")
 	tag = _RICH_TAGS.get(text.get("type"))
 	if tag:
@@ -235,6 +367,12 @@ def _text_html(text):
 	if text.get("type") == "url" and text.get("url") and text.get("text") != text["url"]:
 		return f'<a href="{html.escape(text["url"])}">{inner}</a>'
 	return inner
+
+
+def _received_button(button):
+	"""A button Telegram handed over, or None for one the bot does not send."""
+	text = html.unescape(re.sub(r"<[^>]*>", "", _text_html(button.get("text") or "")))
+	return _button(text, dict(button, copy_text=(button.get("copy_text") or {}).get("text")))
 
 
 def _received(message):
@@ -261,12 +399,16 @@ def _block_text(block, inside=False):
 		rows = ["".join(f"<{cell(c)}>{said(c)}</{cell(c)}>" for c in row) for row in block.get("cells") or []]
 		return "\n".join(["<table>"] + [f"<tr>{row}</tr>" for row in rows] + ["</table>"])
 	if kind == "details":
-		return f"<details><summary>{_text_html(block.get('summary') or '')}</summary>\n{_blocks_text(block)}\n</details>"
+		return f"<details{' open' if block.get('is_open') else ''}><summary>{_text_html(block.get('summary') or '')}</summary>\n{_blocks_text(block)}\n</details>"
 	if kind in ("blockquote", "expandable_blockquote"):
 		return f"<blockquote>{'<br>'.join(filter(None, (_block_text(part, True) for part in block.get('blocks') or [])))}</blockquote>"
-	if kind == "buttons" or not block.get("text"):
+	if kind == "buttons":
+		return row(_received_row(block)) if _received_row(block) else None
+	if not block.get("text"):
 		return None
 	text = _text_html(block["text"])
+	if kind == "pre" and block.get("language"):
+		text = f'<code class="language-{html.escape(block["language"])}">{text}</code>'
 	tag = {"pre": "pre", "footer": "footer", "heading": f"h{block.get('size')}"}.get(kind)
 	if kind != "pre" and (inside or tag):
 		text = text.replace("\n", "<br>")
@@ -277,27 +419,51 @@ def _blocks_text(message):
 	return "\n\n".join(filter(None, (_block_text(block) for block in message.get("blocks") or [])))
 
 
+def _received_row(block):
+	return list(filter(None, map(_received_button, block.get("buttons") or [])))
+
+
+def _under(blocks):
+	"""Where the buttons under the text begin: the rows with nothing after them. Any other is part of it."""
+	at = len(blocks)
+	while at and blocks[at - 1].get("type") == "buttons":
+		at -= 1
+	return at
+
+
 def message_html(message):
-	"""The text of one of the bot's messages, without its buttons, to send it again. None when it has none."""
+	"""
+	The text of one of the bot's messages, to send it again: with the buttons
+	it has inside, and without the ones under it. None when it has none.
+	"""
 	blocks = _received(message)
 	if blocks is None:
 		return getattr(message, "html_text", None)
-	return _blocks_text({"blocks": blocks}) or None
+	return _blocks_text({"blocks": blocks[:_under(blocks)]}) or None
 
 
 def message_markup(message):
-	"""The buttons of one of the bot's messages, inside it or under it, or None."""
+	"""The buttons under the text of one of the bot's messages, inside it or not, or None."""
 	blocks = _received(message)
 	if blocks is None:
 		return getattr(message, "reply_markup", None)
-	def back(button):
-		text = html.unescape(re.sub(r"<[^>]*>", "", _text_html(button.get("text") or "")))
-		if button.get("copy_text"):
-			return copy_button(text, button["copy_text"].get("text"))
-		return InlineKeyboardButton(text, callback_data=button["callback_data"], style=button.get("style")) if button.get("callback_data") else None
-	rows = [list(filter(None, map(back, block.get("buttons") or []))) for block in blocks if block.get("type") == "buttons"]
-	rows = [row for row in rows if row]
-	return InlineKeyboardMarkup(keyboard=rows) if rows else None
+	found = [buttons for buttons in map(_received_row, blocks[_under(blocks):]) if buttons]
+	return InlineKeyboardMarkup(keyboard=found) if found else None
+
+
+def message_callbacks(message):
+	"""What each button of one of the bot's messages sends, the ones in its text too. None when that is not known."""
+	blocks = _received(message)
+	if blocks is None:
+		keyboard = getattr(getattr(message, "reply_markup", None), "keyboard", None)
+		return [button.callback_data for buttons in keyboard for button in buttons if button.callback_data] if isinstance(keyboard, list) else None
+	def sent(part):
+		if isinstance(part, list):
+			return [data for one in part for data in sent(one)]
+		if not isinstance(part, dict):
+			return []
+		return ([part["callback_data"]] if part.get("callback_data") else []) + sent(list(part.values()))
+	return sent(blocks)
 
 
 def is_rich(message):

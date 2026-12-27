@@ -171,12 +171,12 @@ Most commands can be used in two ways: typing the command alone (`/run`) to let 
 | Command | Description |
 |---|---|
 | `/start` | Main menu with buttons, grouped by kind of action |
-| `/list` | Full list of containers |
+| `/list` | Full list of containers, grouped by host if you have several. Tap the name of one, or of a project, to open its information |
 | `/run` `/stop` `/restart` | Start / stop / restart a container or a whole Compose project |
 | `/delete` | Remove a container or a whole Compose project |
 | `/exec` | Run a command inside a container |
 | `/logs` `/logfile` | Logs in the chat or as a file |
-| `/checkupdate` | Check whether a container, or a whole Compose project, has an update available |
+| `/checkupdate` | Check whether a container, a whole Compose project or all of them have an update available |
 | `/updateall` | Update every container, across every host at once. With nothing pending it says when that was checked and lets you check right then |
 | `/changetag` | Change the image tag (rollback or jump to another version). The ones of the same variant as yours come first |
 | `/compose` | Extract the `docker-compose` of a container or a project |
@@ -184,7 +184,7 @@ Most commands can be used in two ways: typing the command alone (`/run`) to let 
 | `/ports` | List used ports, check a specific one or generate a free one |
 | `/prune` | Clean up unused containers, images, networks, anonymous volumes or build cache. It says what it will delete before you confirm |
 | `/mute <minutes>` | Mute notifications for a number of minutes. Without them, you pick how long with buttons |
-| `/schedule` | Menu to create, edit and delete scheduled tasks |
+| `/schedule` | Your scheduled tasks, each with its buttons to edit it, run it right away, disable it or delete it |
 | `/settings` | Bot settings: language, columns, update checking, notification channel and **Docker hosts** |
 | `/version` `/donate` `/donors` | Current version / donate / list of donors |
 
@@ -195,7 +195,7 @@ Most commands can be used in two ways: typing the command alone (`/run`) to let 
 
 If your containers were created with `docker compose`, the bot recognizes them automatically as a **project** and shows them grouped.
 
-Commands like `/run`, `/stop`, `/restart`, `/delete`, `/info` or `/compose` will show the project list first, and the containers when you pick a project. On `/run` and `/stop` only the services the action makes sense for are offered (stopped and running respectively), matching what the project button counter already showed. Start, stop, restart and delete actions can be applied to the **whole project** or to an individual container.
+Commands like `/run`, `/stop`, `/restart`, `/delete`, `/info` or `/compose` will show the list of projects; unfold one to see its containers. On `/run` and `/stop` only the services the action makes sense for are offered (stopped and running respectively), which are the ones the number next to the project counts. Start, stop, restart and delete actions can be applied to the **whole project** or to an individual container.
 
 </details>
 
@@ -638,9 +638,9 @@ services:
 <details>
 <summary>🧩 My containers were created with docker-compose and appear grouped, can I still manage just one?</summary>
 
-Yes. When you enter a project you'll see each container separately with its status, and you can act on it individually, just like with standalone containers.
+Yes. Unfold a project and you'll see each container separately with its status, and you can act on it individually, just like with standalone containers.
 
-The global actions (start, stop, restart or delete the whole project) are available as an extra button inside the project menu.
+The global actions (start, stop, restart or delete the whole project) are available as one more button, under its containers.
 </details>
 
 <details>

@@ -1237,16 +1237,19 @@ def test_a_batch_deletes_the_old_image_its_containers_shared_once_it_is_over():
 		old = publish("7.0")
 		first, second = run("img-a"), run("img-b")
 		new = publish("7.1")
-		seen = []
+		seen, left = [], []
 
 		def perform(*args, **kwargs):
 			outcome = real_perform(*args, **kwargs)
 			seen.append(present(old))
+			left.append(outcome.ref)
 			return outcome
 
 		core.perform_container_update = perform
 		core.update_containers([(_ref(core, first), first.name), (_ref(core, second), second.name)])
 		assert seen == [True, True], f"se borró la imagen vieja en mitad del lote: {seen}"
+		# Which container each one is now, for its name in the result to open it.
+		assert left == [_ref(core, fetch("img-a")), _ref(core, fetch("img-b"))] and _ref(core, first) not in left, left
 		assert sent[-1].startswith(core.get_text("updated_batch", 2, 2)), sent[-1]
 
 		deadline = time.time() + 60
@@ -1677,22 +1680,24 @@ volumes:
 		while time.time() < deadline and not (fetch("qb").attrs.get("State") or {}).get("OOMKilled"):
 			time.sleep(0.5)
 		owner = core.manager(core.host_registry.local_host_id())
+		# Each container it names opens its own.
+		named = lambda shown, name: core.buttons.link(shown, f"open|{core.container_ref(owner.host_id, fetch(name))}")
 		plex, _, can_start, gathered = owner.get_info(fetch("plex").id, PREFIX + "plex")
 		assert not can_start
 		# What it does with a new version is on its button now, not in the text.
 		assert (gathered["update_mode"], gathered["update_mode_label"]) == ("auto", core.LABEL_AUTO_UPDATE), gathered
 		for expected in ("💚", "<td>1.4.2</td>", f"({core.get_text('info_limit')}: 2 CPU)",
 							"/ 256.0 MiB", "25201 → 32400/tcp", f"<td><code>{PREFIX}cfg</code></td><td><code>/config</code></td>",
-							"<td><code>tmpfs</code></td><td><code>/transcode</code></td>", f"{core.get_text('info_depends_on')}: db",
-							f"{core.get_text('info_dependents')}: overseerr"):
+							"<td><code>tmpfs</code></td><td><code>/transcode</code></td>", f"{core.get_text('info_depends_on')}: {named('db', 'db')}",
+							f"{core.get_text('info_dependents')}: {named('overseerr', 'overseerr')}"):
 			assert expected in plex, (expected, plex)
 		qb, _, can_start, _ = owner.get_info(fetch("qb").id, PREFIX + "qb")
 		assert can_start
-		for expected in (core.get_text("info_oom"), "137 (SIGKILL)", f"<code>{PREFIX}vpn</code>",
+		for expected in (core.get_text("info_oom"), "137 (SIGKILL)", named(f"{PREFIX}vpn", "vpn"),
 							core.get_text("info_privileged"), f"<td>RAM</td><td>{core.get_text('info_limit')}: 32.0 MiB</td>"):
 			assert expected in qb, (expected, qb)
 		vpn_info, _, _, _ = owner.get_info(vpn.id, vpn.name)
-		assert f"{core.get_text('info_network_shared_by')}: {PREFIX}qb" in vpn_info, vpn_info
+		assert f"{core.get_text('info_network_shared_by')}: {named(f'{PREFIX}qb', 'qb')}" in vpn_info, vpn_info
 	finally:
 		cleanup()
 

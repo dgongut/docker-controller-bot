@@ -246,13 +246,18 @@ class Rich(html.parser.HTMLParser):
 			block = self._add({"type": self.TEXTS[tag], "text": []})
 			if block["type"] == "heading":
 				block["size"] = int(tag[1])
+			if block["type"] == "pre":
+				self.last_pre = block
 			self._write(block["text"])
 		elif tag == "tg-button-row":
 			self.row = self._add({"type": "buttons", "buttons": []})["buttons"]
 		elif tag == "tg-button":
-			assert self.stack[-2] == "tg-button-row" and attrs["type"] in ("callback_data", "copy_text")
-			assert attrs.get("style") in (None, "success", "danger", "primary"), attrs
-			if attrs["type"] == "copy_text":
+			assert (self.stack[-2] == "tg-button-row" or self.writing) and attrs["type"] in ("callback_data", "copy_text", "disabled")
+			assert attrs.get("style") in (None, "success", "danger", "primary", "link"), attrs
+			assert attrs.get("style") != "link" or attrs["type"] == "callback_data", attrs
+			if attrs["type"] == "disabled":
+				self.button = {"text": "", "disabled": {}}
+			elif attrs["type"] == "copy_text":
 				assert 1 <= len(attrs["text"]) <= 256, attrs
 				self.button = {"text": "", "copy_text": {"text": attrs["text"]}}
 			else:
@@ -289,7 +294,7 @@ class Rich(html.parser.HTMLParser):
 			self.cells[-1].append(cell)
 			self._write(cell["text"])
 		elif tag == "details":
-			self.into.append(self._add({"type": "details", "summary": [], "blocks": []})["blocks"])
+			self.into.append(self._add({"type": "details", "summary": [], "blocks": [], **({"is_open": True} if "open" in attrs else {})})["blocks"])
 		elif tag == "summary":
 			assert self.stack[-2] == "details"
 			self._write(self.into[-2][-1]["summary"])
@@ -301,6 +306,11 @@ class Rich(html.parser.HTMLParser):
 			assert self.writing and "pre" not in self.stack, "a break out of any text"
 			self.writing[-1].append("\n")
 			self.in_line = False
+		elif tag == "code" and self.stack[-2:-1] == ["pre"] and "class" in attrs:
+			# Of the block, and not a part of its text.
+			assert attrs["class"].startswith("language-"), attrs
+			self.last_pre["language"] = attrs["class"][len("language-"):]
+			self.writing.append(self.writing[-1])
 		else:
 			assert tag in self.INLINE, f"<{tag}> is not known here"
 			assert self.writing, f"<{tag}> out of any text"
@@ -320,7 +330,11 @@ class Rich(html.parser.HTMLParser):
 		self.stack.pop()
 		if tag == "tg-button":
 			assert self.button["text"].strip(), "a button with no text"
-			self.row.append(self.button)
+			if self.stack[-1] == "tg-button-row":
+				self.row.append(self.button)
+			else:
+				self.writing[-1].append({"type": "button", "button": self.button})
+				self.in_line = True
 			self.button = None
 		elif tag == "tg-button-row":
 			assert 1 <= len(self.row) <= 8, self.row
