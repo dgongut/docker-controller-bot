@@ -182,6 +182,7 @@ Most commands can be used in two ways: typing the command alone (`/run`) to let 
 | `/compose` | Extract the `docker-compose` of a container or a project |
 | `/info` | Show detailed information of a container or a project, with buttons to start it, stop it, restart it and see its logs |
 | `/ports` | List used ports, check a specific one or generate a free one |
+| `/machines` | Wake, shut down and reboot other machines at home |
 | `/prune` | Clean up unused containers, images, networks, anonymous volumes or build cache. It says what it will delete before you confirm |
 | `/mute <minutes>` | Mute notifications for a number of minutes. Without them, you pick how long with buttons |
 | `/schedule` | Your scheduled tasks, each with its buttons to edit it, run it right away, disable it or delete it |
@@ -261,9 +262,29 @@ Everything else is configured from the bot itself and stored in `settings.json`,
 |Per container| Which containers update on their own and which aren't checked. Also from each one's `/info`. None by default: it tells you about all of them |
 |Notification channel| Channel where container status changes are exclusively published (start, stop, creation and automatic updates). Management still happens in the private chat with the bot or in TELEGRAM_GROUP. To choose it, just forward the bot a message from the channel, or type its chatId. The bot verifies it can post there before saving it |
 |Docker hosts| The machines the bot manages. Added, tested, renamed, moved to another URL and removed from here. See the remote hosts dropdown |
+|Machines| Other machines at home (a PC, a laptop, a NAS) that the bot wakes, shuts down, reboots and checks. See [Machines](#-machines-wake-shut-down-and-reboot-other-machines) |
 |Anonymous statistics| Once a day it sends anonymous usage figures. Enabled by default. See [Anonymous statistics](#-anonymous-statistics) |
 
 Changes made from `/settings` apply immediately, without restarting the container.
+
+</details>
+
+<details>
+<summary>🖥️ Machines: wake, shut down and reboot other machines</summary>
+
+Besides containers, the bot can manage other machines at home (a PC, a laptop, a NAS). From `/settings` → **🖥️ Machines** or with `/machines`:
+
+- **Wake** sends a Wake-on-LAN magic packet over UDP from the container. Nothing has to be installed on the machine, but the container must be on its network or `broadcast` must be that network's broadcast address (default `255.255.255.255`).
+- **Shut down** and **Reboot** go over SSH with the same `ssh` client as `ssh://` hosts, running the command configured for each machine (default `poweroff` and `reboot`; on Windows, `shutdown /s /t 0` and `shutdown /r /t 0`, editable from the machine's card). It needs a `user@machine` destination with the key already authorised, using the same `~/.ssh/config` and `~/.ssh/known_hosts` mounted for `ssh://` hosts.
+- **Status** is a TCP probe to `address:22` (configurable): if the connection is accepted or refused, the machine is on; if it does not answer in time, it is off. With no address, the status is unknown.
+
+To add a machine, tap **➕ Add a machine** and send a message in this format, fields in any order:
+
+```
+name MAC [IP] [user@ssh]
+```
+
+For example: `PC Samuel 30:56:0F:70:E1:F3 192.168.2.82 Samuel@192.168.2.82`. The MAC may use `:` or `-`. The name may contain spaces; if omitted, the address or `equipo` is used.
 
 </details>
 

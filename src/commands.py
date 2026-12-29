@@ -26,7 +26,7 @@ from core import (
 	mute, print_donors, restart,
 	run,
 	send_list, send_message, send_settings_menu,
-	send_ports_menu,
+	send_ports_menu, send_machines_menu,
 	stop, pending_updates, send_update_list,
 )
 
@@ -142,6 +142,9 @@ def cmd_donors(user_id=None, chat_id=None, container_id=None, container_name=Non
 def cmd_ports(user_id=None, chat_id=None, container_id=None, container_name=None, argument=None):
 	send_ports_menu()
 
+def cmd_machines(user_id=None, chat_id=None, container_id=None, container_name=None, argument=None):
+	send_machines_menu()
+
 def cmd_mute(user_id=None, chat_id=None, container_id=None, container_name=None, argument=None):
 	"""
 	Silences notifications for a number of minutes.
@@ -181,6 +184,7 @@ for _name, _action in {
 	"/changetag": cmd_changetag,
 	"/prune": cmd_prune,
 	"/ports": cmd_ports,
+	"/machines": cmd_machines,
 	"/compose": cmd_compose,
 	"/schedule": cmd_schedule,
 	"/mute": cmd_mute,

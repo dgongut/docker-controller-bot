@@ -1773,6 +1773,12 @@ _VALUE_FOR = {"hostUpdates": "host",
 	"generatePort": "host", "checkPort": "host",
 	# Deliberately a host that is not registered: this one actually removes.
 	"settingsHostRemoveConfirm": "h_nonexistent",
+	"settingsMachine": "m_nonexistent", "settingsMachineWake": "m_nonexistent",
+	"settingsMachineShutdown": "m_nonexistent", "settingsMachineReboot": "m_nonexistent",
+	"settingsMachineRemove": "m_nonexistent", "settingsMachineRemoveConfirm": "m_nonexistent",
+	"settingsMachineShutdownConfirm": "m_nonexistent", "settingsMachineRebootConfirm": "m_nonexistent",
+	"settingsMachineRename": "m_nonexistent", "settingsMachineSsh": "m_nonexistent",
+	"settingsMachineShutdownCommand": "m_nonexistent", "settingsMachineRebootCommand": "m_nonexistent",
 	"settingsSetColumns": "2", "settingsSetLanguage": "ES",
 	"startCategory": "system", "startCommand": "list",
 }
@@ -2842,12 +2848,14 @@ def _quiet_bot():
 def _snapshot_settings():
 	"""Settings and hosts, so a handler that writes cannot leak into the next test."""
 	import copy
-	saved = (copy.deepcopy(store.get("bot")), copy.deepcopy(store.get("hosts")))
+	saved = (copy.deepcopy(store.get("bot")), copy.deepcopy(store.get("hosts")),
+		copy.deepcopy(store.get("machines")))
 
     # noqa: the closure is the point
 	def restore():
 		store.set("bot", saved[0])
 		store.set("hosts", saved[1])
+		store.set("machines", saved[2])
 		dcb.host_registry.reset()
 		dcb.forget_managers()
 	return restore
@@ -5053,6 +5061,20 @@ def _all_keyboards():
 	store.set("hosts", previous)
 	host_registry.reset()
 
+	# The machine screens, with one machine whose probe port refuses at once.
+	previous_machines = store.get("machines")
+	store.set("machines", [{
+		"id": "m_local", "name": "PC Samuel", "mac": "30:56:0F:70:E1:F3",
+		"address": "127.0.0.1", "broadcast": "255.255.255.255", "port": 9,
+		"probe_port": 1, "ssh": "Samuel@127.0.0.1", "shutdown": "poweroff", "reboot": "reboot",
+	}])
+	keyboards.append(dcb.build_settings_machines()[1])
+	keyboards.append(dcb.build_settings_machine("m_local")[1])
+	keyboards.append(dcb.build_settings_machine_shutdown("m_local")[1])
+	keyboards.append(dcb.build_settings_machine_reboot("m_local")[1])
+	keyboards.append(dcb.build_settings_machine_remove("m_local")[1])
+	store.set("machines", previous_machines)
+
 	store.set("bot.notification_channel", "")
 	return keyboards
 
@@ -5078,6 +5100,8 @@ def test_anything_that_repaints_in_place_keeps_its_message():
 	# text prompt, or whatever a command opens.
 	replaces_message = {"settingsAskInterval", "settingsAskChannel", "cancelTextInput",
 						"settingsHostAdd", "settingsHostRename", "settingsHostUrl",
+						"settingsMachineAdd", "settingsMachineRename", "settingsMachineSsh",
+						"settingsMachineShutdownCommand", "settingsMachineRebootCommand",
 						"cerrar"}
 	emitted = set()
 	for markup in _all_keyboards():

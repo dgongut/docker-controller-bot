@@ -49,6 +49,7 @@ from port_manager import PortManager, published_ports
 import callback_registry
 import container_listing
 import host_registry
+import machines
 from i18n import get_text, language
 from logger import debug, error, forget_failures, recent_failures, warning
 from message_queue import MessageQueue
@@ -419,7 +420,7 @@ def allow_again(call):
 # so a slow double tap on a name fell on the button that confirms. And what runs
 # a task, painted again in its place once it has run: the second tap ran it twice.
 # Nor the yes to updating, which falls where the button that asked it was.
-UNHURRIED_PRESSES = ("schedRun|", "schedMenuRun|", "updateAsked|", "updateSelected|", "update|", "delete|", "deleteWholeProject|", "prune|prune", "schedDeleteYes|", "settingsHostRemoveConfirm|")
+UNHURRIED_PRESSES = ("schedRun|", "schedMenuRun|", "updateAsked|", "updateSelected|", "update|", "delete|", "deleteWholeProject|", "prune|prune", "schedDeleteYes|", "settingsHostRemoveConfirm|", "settingsMachineShutdownConfirm|", "settingsMachineRebootConfirm|", "settingsMachineRemoveConfirm|")
 # Less than it takes to read the question.
 READING_SECONDS = 1
 # When each message was last painted, for a moment.
@@ -3580,6 +3581,9 @@ def build_settings():
 		# configuradas, no cuántas están respondiendo ahora mismo.
 		get_text("settings_row_hosts", len(host_registry.hosts(include_paused=True))),
 		callback_data="settingsHosts"))
+	markup.add(InlineKeyboardButton(
+		get_text("settings_row_machines", len(machines.machines())),
+		callback_data="settingsMachines"))
 	if channel:
 		markup.add(InlineKeyboardButton(get_text("button_settings_clear_channel"), callback_data="settingsClearChannel", style=buttons.RED))
 	markup.add(buttons.state_button(get_text("settings_row_telemetry"), telemetry_on(), "settingsTelemetry"))
@@ -4261,6 +4265,165 @@ def build_settings_host_remove(host_id):
 	return question, markup
 
 
+# Status of a machine, as (icon, text key) for the list and the card.
+MACHINE_STATUS = {
+	"on": ("🟢", "settings_machine_online"),
+	"off": ("🔴", "settings_machine_offline"),
+	"unknown": ("❔", "settings_machine_unknown"),
+}
+
+
+def build_settings_machines(back_to="settings"):
+	"""List of machines, each with whether it answers, and the add button."""
+	configured = machines.machines()
+	lines = [get_text("settings_machines_title")]
+	if not configured:
+		lines.append(get_text("settings_machines_empty"))
+	lines.append(get_text("settings_machines_help"))
+	markup = InlineKeyboardMarkup(row_width=1)
+	for entry in configured:
+		icon, _ = MACHINE_STATUS.get(machines.status(entry["id"]), MACHINE_STATUS["unknown"])
+		markup.add(InlineKeyboardButton(f"{icon} {entry['name']}", callback_data=f"settingsMachine|{entry['id']}"))
+	markup.add(InlineKeyboardButton(get_text("button_machine_add"), callback_data="settingsMachineAdd"))
+	_add_navigation(markup, back_to)
+	return "\n".join(lines), markup
+
+
+def build_settings_machine(machine_id):
+	"""One machine: what it is, whether it answers, and what can be done to it."""
+	entry = machines.machine(machine_id)
+	if entry is None:
+		return None
+	state = machines.status(machine_id)
+	lines = [get_text("settings_machine_title", html.escape(entry["name"]))]
+	lines.append(get_text("settings_machine_fields",
+		html.escape(entry["mac"]),
+		html.escape(entry.get("address") or "—"),
+		html.escape(entry.get("ssh") or "—")))
+	lines.append("")
+	lines.append(get_text(MACHINE_STATUS.get(state, MACHINE_STATUS["unknown"])[1]))
+	if not (entry.get("ssh") or "").strip():
+		lines.append(get_text("settings_machine_no_ssh"))
+	markup = InlineKeyboardMarkup(row_width=1)
+	markup.add(InlineKeyboardButton(get_text("button_machine_wake"), callback_data=f"settingsMachineWake|{machine_id}", style=buttons.GREEN))
+	markup.add(InlineKeyboardButton(get_text("button_machine_shutdown"), callback_data=f"settingsMachineShutdown|{machine_id}", style=buttons.RED))
+	markup.add(InlineKeyboardButton(get_text("button_machine_reboot"), callback_data=f"settingsMachineReboot|{machine_id}"))
+	markup.add(InlineKeyboardButton(get_text("button_machine_shutdown_command"), callback_data=f"settingsMachineShutdownCommand|{machine_id}"))
+	markup.add(InlineKeyboardButton(get_text("button_machine_reboot_command"), callback_data=f"settingsMachineRebootCommand|{machine_id}"))
+	markup.add(InlineKeyboardButton(get_text("button_host_rename"), callback_data=f"settingsMachineRename|{machine_id}"))
+	markup.add(InlineKeyboardButton(get_text("button_machine_ssh"), callback_data=f"settingsMachineSsh|{machine_id}"))
+	markup.add(InlineKeyboardButton(get_text("button_machine_remove"), callback_data=f"settingsMachineRemove|{machine_id}", style=buttons.RED))
+	_add_navigation(markup, "settingsMachines")
+	return "\n".join(lines), markup
+
+
+def _machine_confirm(machine_id, kind):
+	"""Confirmation for shutting down, rebooting or removing one machine."""
+	entry = machines.machine(machine_id)
+	if entry is None:
+		return None
+	name = html.escape(entry["name"])
+	markup = InlineKeyboardMarkup(row_width=1)
+	if kind == "remove":
+		markup.add(InlineKeyboardButton(get_text("button_machine_remove_confirm"),
+			callback_data=f"settingsMachineRemoveConfirm|{machine_id}", style=buttons.RED))
+		_add_navigation(markup, f"settingsMachine|{machine_id}")
+		return get_text("settings_machine_remove_confirm", name), markup
+	reboot = kind == "reboot"
+	markup.add(InlineKeyboardButton(
+		get_text("button_machine_reboot_confirm" if reboot else "button_machine_shutdown_confirm"),
+		callback_data=f"settingsMachine{'Reboot' if reboot else 'Shutdown'}Confirm|{machine_id}",
+		style=buttons.GREEN if reboot else buttons.RED))
+	_add_navigation(markup, f"settingsMachine|{machine_id}")
+	question = get_text(
+		"settings_machine_confirm_reboot" if reboot else "settings_machine_confirm_shutdown",
+		name,
+		html.escape(entry.get("reboot" if reboot else "shutdown") or ""),
+		html.escape(entry.get("ssh") or "—"))
+	return question, markup
+
+
+def build_settings_machine_shutdown(machine_id):
+	return _machine_confirm(machine_id, "shutdown")
+
+
+def build_settings_machine_reboot(machine_id):
+	return _machine_confirm(machine_id, "reboot")
+
+
+def build_settings_machine_remove(machine_id):
+	return _machine_confirm(machine_id, "remove")
+
+
+def ask_machine_rename(user_id, machine_id):
+	"""Asks for a machine's new name, saying which machine it is."""
+	entry = machines.machine(machine_id)
+	if entry is None:
+		send_settings_menu(screen="machines")
+		return
+	ask_text_input(user_id, f"machine_rename:{machine_id}", "settings_host_ask_name", back_to="machines",
+		asked_from=f"machine:{machine_id}", prompt_args=(html.escape(entry["name"]),))
+
+
+def ask_machine_ssh(user_id, machine_id):
+	"""Asks for the ssh destination of a machine, saying what it is now."""
+	entry = machines.machine(machine_id)
+	if entry is None:
+		send_settings_menu(screen="machines")
+		return
+	ask_text_input(user_id, f"machine_ssh:{machine_id}", "settings_machine_ask_ssh", back_to="machines",
+		asked_from=f"machine:{machine_id}", prompt_args=(html.escape(entry["name"]), html.escape(entry.get("ssh") or "—")))
+
+
+def ask_machine_command(user_id, machine_id, field):
+	"""Asks for the shutdown or reboot command of a machine, saying what it is now."""
+	entry = machines.machine(machine_id)
+	if entry is None:
+		send_settings_menu(screen="machines")
+		return
+	reboot = field == "reboot"
+	ask_text_input(user_id, f"machine_{'reboot' if reboot else 'shutdown'}:{machine_id}",
+		"settings_machine_ask_reboot" if reboot else "settings_machine_ask_shutdown",
+		back_to="machines", asked_from=f"machine:{machine_id}",
+		prompt_args=(html.escape(entry["name"]), html.escape(entry.get(field) or "")))
+
+
+def wake_machine(machine_id):
+	"""Sends the magic packet and says whether it went out."""
+	entry = machines.machine(machine_id)
+	name = html.escape(entry["name"]) if entry else machine_id
+	ok, reason = machines.wake(machine_id)
+	if ok:
+		send_message(message=get_text("settings_machine_wake_sent", name))
+	else:
+		send_message(message=get_text("settings_machine_wake_failed", name, html.escape(reason)))
+
+
+def power_machine(machine_id, reboot=False):
+	"""Runs the shutdown or reboot command over ssh and says how it went."""
+	entry = machines.machine(machine_id)
+	name = html.escape(entry["name"]) if entry else machine_id
+	ok, message = machines.power(machine_id, reboot=reboot)
+	if ok:
+		key = "settings_machine_reboot_done" if reboot else "settings_machine_shutdown_done"
+		send_message(message=get_text(key, name))
+		return
+	if message == "no_ssh":
+		send_message(message=get_text("settings_machine_no_ssh_text", name))
+	elif message == "ssh":
+		send_message(message=get_text("settings_machine_ssh_failed", name))
+	elif message == "timeout":
+		send_message(message=get_text("settings_machine_shutdown_failed", name, get_text("settings_machine_ssh_timeout")))
+	else:
+		send_message(message=get_text("settings_machine_shutdown_failed", name, html.escape(message)))
+
+
+def send_machines_menu():
+	"""Opens /machines: the same list as in settings, going back to /start."""
+	text, markup = build_settings_machines(back_to="startMenu")
+	send_message(message=text, reply_markup=markup)
+
+
 def parse_host_definition(raw):
 	"""
 	Reads what someone typed when adding a host.
@@ -4302,10 +4465,14 @@ def build_settings_screen(screen):
 		return build_settings_updates(opened=screen.partition(":")[2])
 	if screen == "hosts":
 		return build_settings_hosts()
+	if screen == "machines":
+		return build_settings_machines()
 	if screen == "telemetry":
 		return build_settings_telemetry()
 	if screen.startswith("host:"):
 		return build_settings_host(screen.split(":", 1)[1]) or build_settings_hosts()
+	if screen.startswith("machine:"):
+		return build_settings_machine(screen.split(":", 1)[1]) or build_settings_machines()
 	return build_settings()
 
 def send_settings_menu(prefix=None, screen="main"):
@@ -4698,6 +4865,46 @@ def apply_settings_text_value(field, raw):
 			return None
 		return get_text("settings_updated")
 
+	if field == "machine_add":
+		name, mac, address, ssh = machines.parse_definition(raw)
+		try:
+			entry = machines.add_machine(name, mac, address, ssh)
+		except machines.MachineRejected as e:
+			debug(f"Rejected machine definition [{raw}]: {e.reason}")
+			if e.reason == "duplicate":
+				send_message(message=get_text("settings_machine_duplicate", html.escape(mac or name)))
+			else:
+				send_message(message=get_text("settings_machine_invalid"))
+			return None
+		return get_text("settings_machine_added", html.escape(entry["name"]))
+
+	if field.startswith("machine_rename:"):
+		machine_id = field.split(":", 1)[1]
+		if not machines.rename_machine(machine_id, raw):
+			send_message(message=get_text("error_invalid_selection"))
+			return None
+		return get_text("settings_updated")
+
+	if field.startswith("machine_ssh:"):
+		machine_id = field.split(":", 1)[1]
+		if not machines.update_machine(machine_id, "ssh", raw):
+			send_message(message=get_text("error_invalid_selection"))
+			return None
+		return get_text("settings_machine_updated")
+
+	if field.startswith("machine_shutdown:") or field.startswith("machine_reboot:"):
+		prefix, machine_id = field.split(":", 1)
+		command_field = "reboot" if prefix == "machine_reboot" else "shutdown"
+		try:
+			changed = machines.update_machine(machine_id, command_field, raw)
+		except machines.MachineRejected:
+			send_message(message=get_text("settings_machine_invalid_command"))
+			return None
+		if not changed:
+			send_message(message=get_text("error_invalid_selection"))
+			return None
+		return get_text("settings_machine_updated")
+
 	if field == "notification_channel":
 		# Verify the bot can actually post there before saving it. Storing an
 		# id it cannot post to would send every notification into the void,
@@ -4728,7 +4935,7 @@ START_CATEGORY_COMMANDS = {
 	"containers": ("list", "run", "stop", "restart", "delete"),
 	"diagnose": ("logs", "logfile", "info", "exec"),
 	"updates": ("checkupdate", "updateall", "changetag"),
-	"system": ("prune", "ports", "compose"),
+	"system": ("prune", "ports", "compose", "machines"),
 	"automation": ("schedule", "mute"),
 	"about": ("version", "donate", "donors"),
 }
@@ -5117,7 +5324,7 @@ def parse_command(text):
 	command, _, addressee = first.partition("@")
 	return command, addressee
 
-@bot.message_handler(commands=["start", "list", "run", "stop", "restart", "delete", "exec", "checkupdate", "updateall", "changetag", "logs", "logfile", "compose", "mute", "schedule", "settings", "info", "version", "donate", "donors", "prune", "ports"])
+@bot.message_handler(commands=["start", "list", "run", "stop", "restart", "delete", "exec", "checkupdate", "updateall", "changetag", "logs", "logfile", "compose", "mute", "schedule", "settings", "info", "version", "donate", "donors", "prune", "ports", "machines"])
 @with_reply_context
 def command_controller(message):
 	userId = message.from_user.id
@@ -12239,6 +12446,7 @@ def register_bot_commands():
 		telebot.types.BotCommand("/mute", get_text("menu_mute")),
 		telebot.types.BotCommand("/info", get_text("menu_info")),
 		telebot.types.BotCommand("/ports", get_text("menu_ports")),
+		telebot.types.BotCommand("/machines", get_text("menu_machines")),
 		telebot.types.BotCommand("/version", get_text("menu_version")),
 		telebot.types.BotCommand("/donate", get_text("menu_donate")),
 		telebot.types.BotCommand("/donors", get_text("menu_donors"))

@@ -190,6 +190,7 @@ Casi todos funcionan de dos formas: escribe el comando solo (`/run`) y el bot te
 | `/compose` | Extrae el `docker-compose` de un contenedor o proyecto |
 | `/info` | Muestra información detallada de un contenedor o de un proyecto, con botones para iniciarlo, detenerlo, reiniciarlo y ver sus logs |
 | `/ports` | Lista puertos usados, comprueba uno concreto o genera uno libre |
+| `/machines` | Enciende, apaga y reinicia otras máquinas de casa |
 | `/prune` | Limpia contenedores, imágenes, redes, volúmenes anónimos o caché de build que no se usan. Antes de confirmar te dice qué va a borrar |
 | `/mute <minutos>` | Silencia las notificaciones durante X minutos. Sin minutos, eliges cuánto con botones |
 | `/schedule` | Tus tareas programadas, cada una con sus botones para editarla, ejecutarla en ese momento, desactivarla o borrarla |
@@ -275,9 +276,29 @@ Todo lo demás se configura desde el propio bot y se guarda en `settings.json`, 
 |Por contenedor| Qué contenedores se actualizan solos y cuáles no se comprueban. También desde el `/info` de cada uno. Por defecto ninguno: avisa de todos |
 |Canal de notificaciones| Canal donde se publicarán exclusivamente los cambios de estado de los contenedores (arranque, parada, creación y actualizaciones automáticas). La gestión se sigue haciendo desde el chat privado con el bot o desde TELEGRAM_GROUP. Para elegirlo basta con reenviarle un mensaje del canal, o escribir su chatId. El bot comprueba que puede publicar ahí antes de guardarlo |
 |Hosts de Docker| Las máquinas que gestiona el bot. Se añaden, se prueban, se renombran, se les cambia la URL y se quitan desde aquí. Ver desplegable de hosts remotos |
+|Equipos| Otras máquinas de casa (un PC, un portátil, un NAS) que el bot enciende, apaga, reinicia y vigila. Ver [Equipos](#-equipos-encender-apagar-y-reiniciar-otras-máquinas) |
 |Estadísticas anónimas| Una vez al día envía cifras anónimas de uso. Por defecto activado. Ver [Estadísticas anónimas](#-estadísticas-anónimas) |
 
 Los cambios hechos desde `/settings` se aplican al momento, sin reiniciar el contenedor.
+
+</details>
+
+<details>
+<summary>🖥️ Equipos: encender, apagar y reiniciar otras máquinas</summary>
+
+Además de los contenedores, el bot puede gestionar otras máquinas de casa (un PC, un portátil, un NAS). Desde `/settings` → **🖥️ Equipos** o con `/machines`:
+
+- **Encender** envía un paquete mágico de Wake-on-LAN por UDP desde el contenedor. No hay que instalar nada en la máquina, pero el contenedor tiene que estar en la misma red que ella o el `broadcast` tiene que ser el de esa red (por defecto `255.255.255.255`).
+- **Apagar** y **Reiniciar** se hacen por SSH con el mismo cliente `ssh` que los hosts `ssh://`, ejecutando el comando configurado para cada equipo (por defecto `poweroff` y `reboot`; en un Windows, `shutdown /s /t 0` y `shutdown /r /t 0`, editables desde la ficha del equipo). Necesita un destino `usuario@máquina` con la llave ya autorizada, con la misma configuración de `~/.ssh/config` y `~/.ssh/known_hosts` que se monte para los hosts `ssh://`.
+- **Estado** es una sonda TCP a `dirección:22` (configurable): si la conexión se acepta o se rechaza, la máquina está encendida; si no responde a tiempo, está apagada. Sin dirección, el estado es desconocido.
+
+Para añadir una máquina, pulsa **➕ Añadir equipo** y manda un mensaje con este formato, con los campos en cualquier orden:
+
+```
+nombre MAC [IP] [usuario@ssh]
+```
+
+Por ejemplo: `PC Samuel 30:56:0F:70:E1:F3 192.168.2.82 Samuel@192.168.2.82`. La MAC puede ir con `:` o con `-`. El nombre puede llevar espacios; si no lo pones, se usa la dirección o `equipo`.
 
 </details>
 

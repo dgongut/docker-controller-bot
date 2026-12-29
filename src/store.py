@@ -59,6 +59,12 @@ DEFAULTS = {
 	# The id is generated once and never changes, so cache entries and
 	# schedules survive an alias rename or a change of connection URL.
 	"hosts": [],
+	# Other machines to wake, shut down or reboot. Each entry is
+	# {"id": "m_xxxx", "name": "PC Samuel", "mac": "AA:BB:CC:DD:EE:FF",
+	#  "address": "192.168.2.82", "broadcast": "255.255.255.255", "port": 9,
+	#  "probe_port": 22, "ssh": "user@192.168.2.82", "shutdown": "poweroff",
+	#  "reboot": "reboot"}. See machines.py.
+	"machines": [],
 	# How the bot treats each container, by host id and then container name:
 	# {"h_xxxx": {"jellyfin": {"updates": "auto"}}}. See container_update_mode.
 	"containers": {},

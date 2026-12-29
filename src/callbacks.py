@@ -1249,6 +1249,98 @@ def cb_settingsHostRemoveConfirm(ctx):
 	core.render_settings(ctx.chatId, ctx.messageId, "hosts")
 
 
+# --- EQUIPOS -------------------------------------------------------------
+
+def _paint_machine_screen(ctx, built):
+	"""Shows a machine screen, or the list when the machine is gone."""
+	if not built:
+		core.render_settings(ctx.chatId, ctx.messageId, "machines")
+		return
+	text, markup = built
+	core.edit_message_text(text, ctx.chatId, ctx.messageId, reply_markup=markup)
+
+
+@callback(name="settingsMachines", keeps_message=True)
+def cb_settingsMachines(ctx):
+	core.render_settings(ctx.chatId, ctx.messageId, "machines")
+
+
+@callback(name="settingsMachine", params=("value",), keeps_message=True)
+def cb_settingsMachine(ctx):
+	"""One machine's screen. Repainting it re-runs the status probe."""
+	_paint_machine_screen(ctx, core.build_settings_machine(ctx.value))
+
+
+@callback(name="settingsMachineAdd", keeps_message=False)
+def cb_settingsMachineAdd(ctx):
+	core.ask_text_input(ctx.userId, "machine_add", "settings_machine_ask", back_to="machines", asked_from="machines")
+
+
+@callback(name="settingsMachineRename", params=("value",), keeps_message=False)
+def cb_settingsMachineRename(ctx):
+	core.ask_machine_rename(ctx.userId, ctx.value)
+
+
+@callback(name="settingsMachineSsh", params=("value",), keeps_message=False)
+def cb_settingsMachineSsh(ctx):
+	core.ask_machine_ssh(ctx.userId, ctx.value)
+
+
+@callback(name="settingsMachineShutdownCommand", params=("value",), keeps_message=False)
+def cb_settingsMachineShutdownCommand(ctx):
+	core.ask_machine_command(ctx.userId, ctx.value, "shutdown")
+
+
+@callback(name="settingsMachineRebootCommand", params=("value",), keeps_message=False)
+def cb_settingsMachineRebootCommand(ctx):
+	core.ask_machine_command(ctx.userId, ctx.value, "reboot")
+
+
+# Once: sending the packet takes no time, but a second tap on a card that has
+# not repainted yet is not asking for anything else.
+@callback(name="settingsMachineWake", params=("value",), keeps_message=True, once=True)
+def cb_settingsMachineWake(ctx):
+	core.wake_machine(ctx.value)
+	_paint_machine_screen(ctx, core.build_settings_machine(ctx.value))
+
+
+@callback(name="settingsMachineShutdown", params=("value",), keeps_message=True)
+def cb_settingsMachineShutdown(ctx):
+	_paint_machine_screen(ctx, core.build_settings_machine_shutdown(ctx.value))
+
+
+@callback(name="settingsMachineReboot", params=("value",), keeps_message=True)
+def cb_settingsMachineReboot(ctx):
+	_paint_machine_screen(ctx, core.build_settings_machine_reboot(ctx.value))
+
+
+@callback(name="settingsMachineRemove", params=("value",), keeps_message=True)
+def cb_settingsMachineRemove(ctx):
+	_paint_machine_screen(ctx, core.build_settings_machine_remove(ctx.value))
+
+
+# Once: a second tap while the ssh command is running would run it twice.
+@callback(name="settingsMachineShutdownConfirm", params=("value",), keeps_message=True, once=True)
+def cb_settingsMachineShutdownConfirm(ctx):
+	core.power_machine(ctx.value, reboot=False)
+	_paint_machine_screen(ctx, core.build_settings_machine(ctx.value))
+
+
+@callback(name="settingsMachineRebootConfirm", params=("value",), keeps_message=True, once=True)
+def cb_settingsMachineRebootConfirm(ctx):
+	core.power_machine(ctx.value, reboot=True)
+	_paint_machine_screen(ctx, core.build_settings_machine(ctx.value))
+
+
+@callback(name="settingsMachineRemoveConfirm", params=("value",), keeps_message=True)
+def cb_settingsMachineRemoveConfirm(ctx):
+	entry = core.machines.machine(ctx.value)
+	name = html.escape(entry["name"]) if entry else ctx.value
+	if core.machines.remove_machine(ctx.value):
+		core.send_message(message=get_text("settings_machine_removed", name))
+	core.render_settings(ctx.chatId, ctx.messageId, "machines")
+
+
 @callback(name="muteFor", params=("value",))
 def cb_muteFor(ctx):
 	if not core.mute_for(ctx.value):
