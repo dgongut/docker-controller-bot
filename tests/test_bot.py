@@ -245,16 +245,16 @@ def test_the_clear_channel_button_only_appears_with_a_channel():
 
 
 def test_the_interval_is_validated():
-	assert dcb.apply_settings_text_value("check_update_every_hours", "0.5") is not None
+	assert dcb.apply_settings_text_value("check_update_every_hours", "0.5")[1]
 	assert store.get("bot.check_update_every_hours") == 0.5
-	assert dcb.apply_settings_text_value("check_update_every_hours", "2,5") is not None
+	assert dcb.apply_settings_text_value("check_update_every_hours", "2,5")[1]
 	assert store.get("bot.check_update_every_hours") == 2.5, "debe aceptar coma decimal"
 
 	original = dcb.send_message
 	dcb.send_message = lambda *args, **kwargs: None
 	try:
 		for bad in ("0", "-3", "hola", "", "nan", "inf", "-inf", "1e400", "NaN"):
-			assert dcb.apply_settings_text_value("check_update_every_hours", bad) is None, bad
+			assert not dcb.apply_settings_text_value("check_update_every_hours", bad)[1], bad
 		assert store.get("bot.check_update_every_hours") == 2.5, "un valor inválido no se guarda"
 	finally:
 		dcb.send_message = original
@@ -321,8 +321,8 @@ def test_fixed_times_and_the_interval_are_one_choice():
 	try:
 		store.set("bot.check_updates", True)
 		assert dcb.update_check_times() == []
-		assert dcb.apply_settings_text_value("check_update_time", "04:00") is not None
-		assert dcb.apply_settings_text_value("check_update_time", "16:30") is not None
+		assert dcb.apply_settings_text_value("check_update_time", "04:00")[1]
+		assert dcb.apply_settings_text_value("check_update_time", "16:30")[1]
 		assert dcb.update_check_times() == ["0 4 * * *", "30 16 * * *"]
 		assert "04:00, 16:30" in dcb.build_starting_message()
 
@@ -339,12 +339,12 @@ def test_fixed_times_and_the_interval_are_one_choice():
 		assert all(len(data.encode()) <= 64 for data in callbacks)
 
 		# The same time twice is said, not stored twice.
-		assert dcb.apply_settings_text_value("check_update_time", "4") is None
+		assert not dcb.apply_settings_text_value("check_update_time", "4")[1]
 		assert store.get("bot.check_update_times") == ["0 4 * * *", "30 16 * * *"]
 
 		# Answering the interval is choosing it: the times stop applying, but
 		# are kept for when fixed times are chosen again.
-		assert dcb.apply_settings_text_value("check_update_every_hours", "6") is not None
+		assert dcb.apply_settings_text_value("check_update_every_hours", "6")[1]
 		assert dcb.update_check_times() == []
 		assert _unfolded(dcb.build_settings_updates()[0]) == [dcb.get_text("button_settings_update_every", "6")]
 		dcb.choose_update_times(1, 1)
@@ -364,7 +364,7 @@ def test_fixed_times_and_the_interval_are_one_choice():
 def test_choosing_fixed_times_with_none_shows_the_hours():
 	shown = []
 	original = dcb.render_settings
-	dcb.render_settings = lambda chat_id, message_id, screen="main": shown.append(screen)
+	dcb.render_settings = lambda chat_id, message_id, screen="main", opens=True: shown.append(screen)
 	try:
 		_use_interval()
 		dcb.choose_update_times(1, 1)
@@ -421,7 +421,7 @@ def test_update_times_are_kept_in_the_order_of_the_clock():
 	try:
 		_use_interval()
 		for typed in ("0 4 * * 1-5", "16:30", "@daily", "4"):
-			assert dcb.apply_settings_text_value("check_update_time", typed) is not None, typed
+			assert dcb.apply_settings_text_value("check_update_time", typed)[1], typed
 		assert dcb.update_check_times() == ["0 4 * * *", "30 16 * * *", "0 4 * * 1-5", "@daily"]
 	finally:
 		undo(); _use_interval()
@@ -433,9 +433,9 @@ def test_a_cron_that_is_a_time_of_day_is_the_same_time_as_its_button():
 	try:
 		_use_interval()
 		assert dcb.parse_update_time("00  04 * * *") == "0 4 * * *"
-		assert dcb.apply_settings_text_value("check_update_time", "00 04 * * *") is not None
+		assert dcb.apply_settings_text_value("check_update_time", "00 04 * * *")[1]
 		assert dcb.update_check_times() == ["0 4 * * *"]
-		assert dcb.apply_settings_text_value("check_update_time", "04:00") is None, "ya estaba"
+		assert not dcb.apply_settings_text_value("check_update_time", "04:00")[1], "ya estaba"
 		styles = harness.keyboard_styles(_when())
 		assert styles["04:00"] == "success", styles
 
@@ -463,7 +463,7 @@ def test_there_is_room_for_only_so_many_update_times():
 		dcb.toggle_update_hour("c", 1, 1, "23")
 		assert len(dcb.update_check_times()) == dcb.MAX_UPDATE_TIMES
 		assert alerts[-1][1] and str(dcb.MAX_UPDATE_TIMES) in alerts[-1][0], alerts[-1]
-		assert dcb.apply_settings_text_value("check_update_time", "23:30") is None
+		assert not dcb.apply_settings_text_value("check_update_time", "23:30")[1]
 		assert len(dcb.update_check_times()) == dcb.MAX_UPDATE_TIMES
 
 		# Taking one away still works, and makes room.
@@ -518,7 +518,7 @@ def test_an_old_button_does_not_cost_the_times_kept_under_the_interval():
 		assert dcb.update_check_times() == ["0 4 * * *", "0 6 * * *", "0 20 * * *"], "añadir sí, y con las guardadas"
 
 		store.set("bot.check_update_mode", "interval")
-		assert dcb.apply_settings_text_value("check_update_time", "22:15") is not None
+		assert dcb.apply_settings_text_value("check_update_time", "22:15")[1]
 		assert dcb.update_check_times() == ["0 4 * * *", "0 6 * * *", "0 20 * * *", "15 22 * * *"]
 	finally:
 		dcb.answer_callback_quietly, dcb.render_settings = original
@@ -651,7 +651,7 @@ def test_when_to_check_is_chosen_without_leaving_the_screen():
 	undo = _quiet_bot()
 	shown = []
 	original = dcb.render_settings
-	dcb.render_settings = lambda chat_id, message_id, screen="main": shown.append(screen)
+	dcb.render_settings = lambda chat_id, message_id, screen="main", opens=True: shown.append(screen)
 	every = lambda: dcb.get_text("button_settings_update_every", "4")
 	times = dcb.get_text("button_settings_update_at_times")
 	try:
@@ -734,7 +734,7 @@ def test_the_usual_intervals_are_buttons_and_any_other_is_typed():
 			assert dcb.update_interval_hours() == 12, bad
 
 		# A typed one is one more, and the one marked.
-		assert dcb.apply_settings_text_value("check_update_every_hours", "0.5") is not None
+		assert dcb.apply_settings_text_value("check_update_every_hours", "0.5")[1]
 		styles = harness.keyboard_styles(_when())
 		assert styles["0.5 h"] == "success" and styles["12 h"] is None, styles
 	finally:
@@ -877,11 +877,11 @@ def test_the_channel_is_verified_before_being_saved():
 	posted = []
 	try:
 		dcb.bot.send_message = lambda *args, **kwargs: (_ for _ in ()).throw(Exception("not enough rights"))
-		assert dcb.apply_settings_text_value("notification_channel", "-100999") is None
+		assert not dcb.apply_settings_text_value("notification_channel", "-100999")[1]
 		assert store.get("bot.notification_channel") == ""
 
 		dcb.bot.send_message = lambda chat_id, text, **kwargs: posted.append((chat_id, text)) or MagicMock()
-		assert dcb.apply_settings_text_value("notification_channel", "-100999") is not None
+		assert dcb.apply_settings_text_value("notification_channel", "-100999")[1]
 		assert store.get("bot.notification_channel") == "-100999"
 		assert posted == [("-100999", dcb.get_text("settings_channel_test"))], posted
 	finally:
@@ -890,7 +890,7 @@ def test_the_channel_is_verified_before_being_saved():
 
 
 def test_an_unknown_setting_writes_nothing():
-	assert dcb.apply_settings_text_value("does_not_exist", "x") is None
+	assert not dcb.apply_settings_text_value("does_not_exist", "x")[1]
 
 
 # ---------------------------------------------------------------------------
@@ -1767,7 +1767,7 @@ def test_the_same_question_names_no_host_when_there_is_only_one():
 
 # What to hand each callback that takes a `value`, since the shape depends on
 # the callback: most want a host id, a couple want a setting.
-_VALUE_FOR = {"hostUpdates": "host", 
+_VALUE_FOR = {"hostUpdates": "host", "settingsHostTest": "host",
 	"pickHost": "host", "portsHost": "host", "pruneHost": "host", "prune": "host",
 	"settingsHost": "host", "settingsHostRename": "host", "settingsHostRemove": "host",
 	"generatePort": "host", "checkPort": "host",
@@ -3036,16 +3036,16 @@ def test_the_ports_screen_asks_about_the_host_you_are_looking_at():
 	bind_free = {"value": True}
 	dcb.port_manager._is_port_available = lambda port: bind_free["value"]
 	try:
-		taken_on_nas, _ = dcb.check_specific_port(8080, "h_nas")
-		free_locally, _ = dcb.check_specific_port(8080, "h_local")
+		taken_on_nas, _, _ = dcb.check_specific_port(8080, "h_nas")
+		free_locally, _, _ = dcb.check_specific_port(8080, "h_local")
 		assert taken_on_nas is False, "8080 está ocupado en el nas"
 		assert free_locally is True, "y libre en el host local"
 
 		# Something of the bot's own machine listening on a port says nothing
 		# about another one: for the NAS, only what its containers publish.
 		bind_free["value"] = False
-		free_on_nas, _ = dcb.check_specific_port(9090, "h_nas")
-		taken_locally, _ = dcb.check_specific_port(9090, "h_local")
+		free_on_nas, _, _ = dcb.check_specific_port(9090, "h_nas")
+		taken_locally, _, _ = dcb.check_specific_port(9090, "h_local")
 		assert free_on_nas is True, "nada publica el 9090 en el nas"
 		assert taken_locally is False, "pero aquí algo lo usa"
 
@@ -3079,7 +3079,7 @@ def test_a_port_question_about_a_host_that_is_gone_says_so():
 	except dcb.host_registry.HostUnavailable as e:
 		message = dcb.host_unusable(e.host_id, e.reason)
 	assert message == dcb.get_text("host_not_in_use", dcb.get_text("host_unknown"), dcb.get_text("host_removed")), message
-	available, answer = dcb.check_specific_port(8080, "h_vanished")
+	available, answer, _ = dcb.check_specific_port(8080, "h_vanished")
 	assert available is False and answer == message, answer
 
 
@@ -3870,11 +3870,87 @@ def test_the_more_info_link_points_somewhere_that_exists():
 		"docker.io/linuxserver/plex:latest": "https://hub.docker.com/r/linuxserver/plex",
 		"lscr.io/linuxserver/plex:latest": "https://hub.docker.com/r/linuxserver/plex",
 		"quay.io/prometheus/node-exporter:v1": "https://quay.io/repository/prometheus/node-exporter",
+		"ghcr.io/home-assistant/home-assistant:stable": "https://github.com/home-assistant/home-assistant/pkgs/container/home-assistant",
+		# The package is all that follows the owner: with only its first part, GitHub answers 404.
+		"ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:1":
+			"https://github.com/open-telemetry/opentelemetry-collector-releases/pkgs/container/opentelemetry-collector-releases%2Fopentelemetry-collector",
+		"gcr.io/cadvisor/cadvisor:v0.49": "https://gcr.io/cadvisor/cadvisor",
+		"public.ecr.aws/docker/library:1": "https://gallery.ecr.aws/docker/library",
+		"registro.example.com/app": None,
 		"nas:5000/app:latest": None,
 		"localhost/app": None,
 	}
 	for image, expected in cases.items():
 		assert dcb.build_registry_url(image)[0] == expected, (image, dcb.build_registry_url(image))
+
+
+def test_the_tags_of_docker_hub_are_the_ones_for_this_machine():
+	"""A tag whose images are gone has none, and not an empty list: it took the whole list with it."""
+	asked = []
+	class Answer:
+		status_code = 200
+		def __init__(self, results):
+			self.results = results
+		def json(self):
+			return {"results": self.results}
+	tags = [{"name": "1.0", "images": [{"architecture": "amd64"}, {"architecture": "arm64"}]}, {"name": "0.9", "images": None},
+			{"name": "0.8", "images": [{"architecture": "amd64"}]}, {"name": "0.7", "images": [{}]}]
+	original = dcb.requests.get, dcb.get_my_architecture
+	dcb.get_my_architecture = lambda host_id=None: "arm64"
+	try:
+		dcb.requests.get = lambda url, timeout: asked.append(url) or Answer(tags)
+		assert dcb.get_docker_tags_from_DockerHub("nginx") == ["1.0"]
+		assert dcb.get_docker_tags_from_DockerHub("linuxserver/plex") == ["1.0"]
+		assert "/library/nginx/" in asked[0] and "/linuxserver/plex/" in asked[1], asked
+		# None for it: all of them, which is better than saying there are none.
+		dcb.requests.get = lambda url, timeout: Answer(tags[1:])
+		assert dcb.get_docker_tags_from_DockerHub("nginx") == ["0.9", "0.8", "0.7"]
+		dcb.get_my_architecture = lambda host_id=None: None
+		assert dcb.get_docker_tags_from_DockerHub("nginx") == []
+	finally:
+		dcb.requests.get, dcb.get_my_architecture = original
+
+
+def test_a_command_runs_without_a_shell_when_the_image_has_none():
+	"""The daemon's own refusal of the shell, and not a command that says something like it, which had been run already."""
+	refused = lambda shell: MagicMock(exit_code=127, output=f'OCI runtime exec failed: exec: "{shell}": executable file not found in $PATH'.encode())
+	ran = []
+	def exec_run(command):
+		ran.append(command)
+		return refused(command[0]) if command[0] in without else MagicMock(exit_code=0, output=b"hecho")
+	container = MagicMock(exec_run=exec_run)
+	owner = dcb.local_manager()
+	original, owner.client.containers.get = owner.client.containers.get, lambda container_id: container
+	try:
+		for without, last in ((("sh", "bash"), ["ver", "--todo", "a b"]), (("sh",), ["bash", "-c", "ver --todo 'a b'"]), ((), ["sh", "-c", "ver --todo 'a b'"])):
+			ran.clear()
+			assert owner.execute_command("abc12", "web", "ver --todo 'a b'") == ("hecho", 0) and ran[-1] == last, ran
+		# What the command itself prints is not a missing shell: once is enough.
+		without = ()
+		ran.clear()
+		container.exec_run = lambda command: ran.append(command) or MagicMock(exit_code=127, output=b'"sh": no se pudo arrancar el servicio')
+		assert owner.execute_command("abc12", "web", "desplegar")[1] == 127 and len(ran) == 1, ran
+	finally:
+		owner.client.containers.get = original
+
+
+def test_a_mute_goes_on_after_a_restart_for_what_is_left_of_it():
+	original = dcb._unmute_timer, dcb.unmute
+	ended = []
+	dcb.unmute = lambda: ended.append(True)
+	try:
+		dcb._unmute_timer = None
+		store.state_set("mute_until", time.time() + 120)
+		dcb.check_mute()
+		assert dcb._unmute_timer is not None and 100 < dcb._unmute_timer.interval <= 120 and dcb.is_muted() and not ended
+		dcb._unmute_timer.cancel()
+		# Over while the bot was not running.
+		store.state_set("mute_until", time.time() - 5)
+		dcb.check_mute()
+		assert ended == [True]
+	finally:
+		dcb._unmute_timer, dcb.unmute = original
+		store.state_set("mute_until", 0)
 
 
 def test_versions_read_old_to_new_and_escape_what_the_image_wrote():
@@ -4347,7 +4423,7 @@ def test_the_start_header_counts_every_host():
 		summary = dcb._start_summary()
 		assert "3" in summary, summary
 		# How many machines those containers came from, so the totals can be read.
-		assert f"<td>{dcb.get_text('start_servers')}</td><td>2</td>" in summary, summary
+		assert f"<td>{dcb.buttons.link(dcb.get_text('start_servers'), 'startHosts')}</td><td>2</td>" in summary, summary
 	finally:
 		dcb.DockerManager.list_containers = original
 		_restore_hosts()
@@ -4360,7 +4436,9 @@ def test_the_start_header_keeps_quiet_about_servers_when_there_is_only_one():
 	dcb.DockerManager.list_containers = lambda self, comando="": [_container("sin-novedades", "running")]
 	try:
 		summary = dcb._start_summary()
-		assert summary == formatting.table([(dcb.get_text("start_containers"), 1), (dcb.get_text("start_running"), 1),
+		# Each opens what it counts, and what there is none of is only a name.
+		assert summary == formatting.table([(dcb.buttons.link(dcb.get_text("start_containers"), "startCommand|list"), 1),
+											(dcb.buttons.link(dcb.get_text("start_running"), "startCommand|stop"), 1),
 											(dcb.get_text("start_stopped"), 0)]), summary
 	finally:
 		dcb.DockerManager.list_containers = original
@@ -4792,22 +4870,18 @@ def test_an_unreachable_host_is_not_saved():
 	typing them, with the reason shown.
 	"""
 	registry = _with_hosts([HOST_FIXTURE[0]])
-	sent = []
-	original = dcb.send_message
-	dcb.send_message = lambda *a, **kw: sent.append(kw.get("message", "")) 
 	try:
-		assert dcb.apply_settings_text_value("host_add", "nas tcp://nas:2375") is None
+		said, stored = dcb.apply_settings_text_value("host_add", "nas tcp://nas:2375")
+		assert not stored and "nas" in said, said
 		assert len(registry.hosts()) == 1, "no debe guardarse"
-		assert any("nas" in message for message in sent), sent
 	finally:
-		dcb.send_message = original
 		_restore_hosts()
 
 
 def test_a_reachable_host_is_saved():
 	registry = _with_hosts([HOST_FIXTURE[0]], unreachable=())
 	try:
-		assert dcb.apply_settings_text_value("host_add", "nas tcp://nas:2375") is not None
+		assert dcb.apply_settings_text_value("host_add", "nas tcp://nas:2375")[1]
 		assert [h["alias"] for h in registry.hosts()] == ["casa", "nas"]
 		assert registry.hosts()[1]["local"] is False
 	finally:
@@ -4819,7 +4893,7 @@ def test_junk_is_rejected_without_saving():
 	original = dcb.send_message
 	dcb.send_message = lambda *a, **kw: None
 	try:
-		assert dcb.apply_settings_text_value("host_add", "esto no es una url") is None
+		assert not dcb.apply_settings_text_value("host_add", "esto no es una url")[1]
 		assert len(registry.hosts()) == 1
 	finally:
 		dcb.send_message = original
@@ -4831,11 +4905,11 @@ def test_renaming_a_host_from_the_menu():
 	original = dcb.send_message
 	dcb.send_message = lambda *a, **kw: None
 	try:
-		assert dcb.apply_settings_text_value("host_rename:h_nas", "sinologia") is not None
+		assert dcb.apply_settings_text_value("host_rename:h_nas", "sinologia")[1]
 		assert registry.alias("h_nas") == "sinologia"
 		# An empty name, or one for a host that is gone, changes nothing.
-		assert dcb.apply_settings_text_value("host_rename:h_nas", "   ") is None
-		assert dcb.apply_settings_text_value("host_rename:h_nope", "x") is None
+		assert not dcb.apply_settings_text_value("host_rename:h_nas", "   ")[1]
+		assert not dcb.apply_settings_text_value("host_rename:h_nope", "x")[1]
 		assert registry.alias("h_nas") == "sinologia"
 	finally:
 		dcb.send_message = original
@@ -5331,6 +5405,12 @@ def _batch_stubs(results, extended=False, own=(), current=()):
 	return calls, sent, edited, deleted, restore
 
 
+def _opened(*names):
+	"""The same, of the containers of _targets: each opens its /info."""
+	links = [f"<b>{dcb.buttons.link(name, f'open|{ref}')}</b>" for ref, name in _targets(*names)]
+	return formatting.bullets(links) if len(links) > 1 else links[0]
+
+
 def _targets(*names):
 	return [(dcb.make_ref("h_local", f"id{n}"), n) for n in names]
 
@@ -5356,8 +5436,8 @@ def test_an_update_batch_ends_in_one_summary_naming_what_failed():
 		assert summary.startswith(dcb.with_failures(i18n.get_text("updated_batch", 2, 3))) and "✅" not in summary, summary
 		assert i18n.get_text("updated_batch_failed") in summary, summary
 		ok_part, failed_part = summary.split(i18n.get_text("updated_batch_failed"))
-		assert "<b>nginx</b>" in ok_part and "<b>sonarr</b>" in ok_part and "plex" not in ok_part, summary
-		assert "<b>plex</b>" in failed_part and "nginx" not in failed_part, summary
+		assert _opened("nginx", "sonarr") in ok_part and "plex" not in ok_part, summary
+		assert _opened("plex") in failed_part and "nginx" not in failed_part, summary
 	finally:
 		restore()
 
@@ -5366,7 +5446,7 @@ def test_a_batch_where_everything_worked_says_nothing_failed():
 	calls, sent, edited, deleted, restore = _batch_stubs({})
 	try:
 		dcb.update_containers(_targets("nginx", "plex"))
-		assert sent[-1] == i18n.get_text("updated_batch", 2, 2) + "\n" + _named("nginx", "plex"), sent[-1]
+		assert sent[-1] == i18n.get_text("updated_batch", 2, 2) + "\n" + _opened("nginx", "plex"), sent[-1]
 	finally:
 		restore()
 
@@ -5379,16 +5459,16 @@ def test_a_batch_accounts_for_what_was_up_to_date_or_gone():
 	calls, sent, edited, deleted, restore = _batch_stubs({})
 	try:
 		dcb.update_containers(_targets("nginx", "plex"),
-			up_to_date=[("h_local:50a44", "sonarr")], missing=[("h_local", "radarr")])
+			up_to_date=_targets("sonarr"), missing=[("h_local", "radarr")])
 		assert [c[0] for c in calls] == ["nginx", "plex"], calls
-		assert sent[-1] == (dcb.with_failures(i18n.get_text("updated_batch", 2, 4)) + "\n" + _named("nginx", "plex")
+		assert sent[-1] == (dcb.with_failures(i18n.get_text("updated_batch", 2, 4)) + "\n" + _opened("nginx", "plex")
 			+ i18n.get_text("updated_batch_failed") + "\n" + _named("radarr")
-			+ i18n.get_text("updated_batch_up_to_date") + "\n" + _named("sonarr")), sent[-1]
+			+ i18n.get_text("updated_batch_up_to_date") + "\n" + _opened("sonarr")), sent[-1]
 
 		# Nothing left to update at all: no progress message, still a result.
 		sent.clear()
-		dcb.update_containers([], up_to_date=[("h_local:50a44", "sonarr")])
-		assert sent == [i18n.get_text("updated_one_up_to_date") + "\n" + _named("sonarr")], sent
+		dcb.update_containers([], up_to_date=_targets("sonarr"))
+		assert sent == [i18n.get_text("updated_one_up_to_date") + "\n" + _opened("sonarr")], sent
 	finally:
 		restore()
 
@@ -5402,13 +5482,13 @@ def test_a_container_already_on_its_newest_image_is_not_updated_again():
 	try:
 		dcb.update_containers(_targets("nginx", "plex"))
 		assert [c[0] for c in calls] == ["nginx"], calls
-		assert sent[-1] == (i18n.get_text("updated_batch", 1, 2) + "\n" + _named("nginx")
-			+ i18n.get_text("updated_batch_up_to_date") + "\n" + _named("plex")), sent[-1]
+		assert sent[-1] == (i18n.get_text("updated_batch", 1, 2) + "\n" + _opened("nginx")
+			+ i18n.get_text("updated_batch_up_to_date") + "\n" + _opened("plex")), sent[-1]
 
 		# The same on its own, from the button of a single update.
 		sent.clear(); calls.clear()
 		dcb.update_container(*_targets("plex")[0])
-		assert calls == [] and sent == [i18n.get_text("updated_one_up_to_date") + "\n" + _named("plex")], sent
+		assert calls == [] and sent == [i18n.get_text("updated_one_up_to_date") + "\n" + _opened("plex")], sent
 
 		# A new tag is another image: what the old one runs says nothing.
 		sent.clear()
@@ -5471,7 +5551,7 @@ def test_the_bot_updates_itself_last_and_outside_the_summary():
 	try:
 		dcb.update_containers(_targets("docker-controller-bot", "nginx"))
 		assert calls == [("nginx", True, False), ("docker-controller-bot", False, True)], calls
-		assert sent[-1] == i18n.get_text("updated_one") + "\n" + _named("nginx"), sent
+		assert sent[-1] == i18n.get_text("updated_one") + "\n" + _opened("nginx"), sent
 	finally:
 		restore()
 
@@ -5563,13 +5643,13 @@ def test_a_single_update_reads_like_a_batch_of_one():
 		assert calls == [("nginx", True, False)], calls
 		assert sent[0] == i18n.get_text("updating", "nginx"), sent
 		assert deleted == [1]
-		assert sent[-1] == i18n.get_text("updated_one") + "\n" + _named("nginx"), sent
+		assert sent[-1] == i18n.get_text("updated_one") + "\n" + _opened("nginx"), sent
 	finally:
 		restore()
 	calls, sent, edited, deleted, restore = _batch_stubs({"nginx": False})
 	try:
 		dcb.update_container(ref, name)
-		assert sent[-1] == i18n.get_text("updated_one_failed") + "\n" + _named("nginx"), sent
+		assert sent[-1] == i18n.get_text("updated_one_failed") + "\n" + _opened("nginx"), sent
 	finally:
 		restore()
 
@@ -6294,20 +6374,18 @@ def test_a_host_that_will_not_add_leaves_a_line_in_the_log():
 	for help showed nothing about the host that would not add.
 	"""
 	import host_registry
-	logged, sent = [], []
-	original = (dcb.debug, dcb.send_message, host_registry.add_host)
+	logged = []
+	original = (dcb.debug, host_registry.add_host)
 	dcb.debug = lambda text: logged.append(text)
-	dcb.send_message = lambda **kw: sent.append(kw.get("message"))
 	try:
 		host_registry.add_host = lambda alias, url: (_ for _ in ()).throw(
 			host_registry.HostUnavailable("h_x", "connection refused"))
-		assert dcb.apply_settings_text_value("host_add", "nas tcp://10.0.0.5:2375") is None
+		assert not dcb.apply_settings_text_value("host_add", "nas tcp://10.0.0.5:2375")[1]
 		host_registry.add_host = lambda alias, url: (_ for _ in ()).throw(host_registry.HostRejected("duplicate"))
-		assert dcb.apply_settings_text_value("host_add", "nas tcp://10.0.0.5:2375") is None
-		assert dcb.apply_settings_text_value("host_add", "   ") is None
+		assert not dcb.apply_settings_text_value("host_add", "nas tcp://10.0.0.5:2375")[1]
+		assert not dcb.apply_settings_text_value("host_add", "   ")[1]
 	finally:
-		dcb.debug, dcb.send_message, host_registry.add_host = original
-	assert len(sent) == 3, sent
+		dcb.debug, host_registry.add_host = original
 	assert any("tcp://10.0.0.5:2375" in line and "connection refused" in line for line in logged), logged
 	assert any("tcp://10.0.0.5:2375" in line and "duplicate" in line for line in logged), logged
 	assert len(logged) == 3, logged
@@ -6827,7 +6905,7 @@ class _FollowedLogs:
 		dcb.read_logs = lambda ref, name: None if self.log[name] is None else f"<pre>{self.log[name]}</pre>"
 		dcb.save_container_refs = lambda *a, **k: None
 
-		def edit(text, chat_id, message_id, parse_mode="html", reply_markup=None):
+		def edit(text, chat_id, message_id, parse_mode="html", reply_markup=None, gone=None):
 			self.edits.append((chat_id, message_id, text, harness.keyboard_callbacks(reply_markup)))
 			return MagicMock() if self.editable else None
 
@@ -7216,7 +7294,7 @@ def test_a_whole_project_is_checked_for_updates_and_answered_once():
 	dcb.same_running_manifest = lambda *a, **kw: False
 	dcb.running_version = lambda host_id, container: "1.0"
 	dcb.available_version = lambda image, reference: "1.1"
-	dcb.send_update_list = lambda pairs, header=None: (lists.append(pairs), headers.append(header))
+	dcb.send_update_list = lambda pairs, header=None, back=None: (lists.append(pairs), headers.append(header))
 	was_checking = store.get("bot.check_updates")
 	store.set("bot.check_updates", True)
 	store.set_container_update_mode("h_local", "cache", "ignore")
@@ -7357,13 +7435,16 @@ def test_checking_one_container_always_answers():
 		owner.force_check_update("abc")
 		assert deleted == [1] and len(sent) == 2, sent
 		assert i18n.get_text("available_update") in sent[1]["message"] and "1.1" in sent[1]["message"]
+		# As in the list of several: its name shows what changes.
+		assert "confirmUpdate|h_local:" in sent[1]["message"], sent
 		assert any(data.startswith("confirmUpdate|") for data in harness.keyboard_callbacks(sent[1]["reply_markup"]))
 		assert status() is True and store.update_versions("h_local", "web") == ("1.0", "1.1")
 
 		sent.clear(); deleted.clear()
 		outcome["remote"] = types.SimpleNamespace(id="sha256:local")
 		owner.force_check_update("abc")
-		assert [kw["message"] for kw in sent[1:]] == [i18n.get_text("already_updated", "web")], sent
+		assert [dcb.buttons.without_buttons(kw["message"]) for kw in sent[1:]] == [i18n.get_text("already_updated", "web")], sent
+		assert "open|h_local:" in sent[1]["message"], sent
 		assert status() is False
 
 		for failure in (RuntimeError("unexpected EOF"), None):
@@ -8532,7 +8613,7 @@ def test_a_button_on_a_container_that_is_gone_still_says_so():
 	local = dcb.host_registry.local_host_id()
 	sent, deleted, answers = _press_with_the_name_not_cached(
 		f"logs|{local}:fffff", _owner_whose_lookup(docker.errors.NotFound("No such container")))
-	assert sent and "fffff" in sent[-1] and "No such container" not in sent[-1], sent
+	assert sent and sent[-1] == dcb.get_text("error_invalid_selection"), sent
 	assert deleted, "el menú tenía que cerrarse"
 	assert answers == ["q1"], answers
 
@@ -8648,7 +8729,7 @@ def test_a_button_with_no_name_does_not_act_on_a_container_created_after_it():
 			assert removed == ["plex"], (name, removed, sent)
 		else:
 			assert removed == [] and "c1015" not in "".join(sent), (removed, sent)
-			assert sent and "ff2e3" in sent[-1], sent
+			assert sent and sent[-1] == dcb.get_text("error_invalid_selection"), sent
 		assert answers == ["q1"], (name, answers)
 
 
@@ -8749,7 +8830,7 @@ def _queue_recorder():
 	calls = []
 
 	def add_message(func, *args, **kwargs):
-		if func.__name__ == "_paint_over_direct":
+		if func.__name__ in ("_paint_over_direct", "_open_screen_direct", "_repaint_direct"):
 			# An edit like any other, from here.
 			func = dcb._edit_message_text_direct
 		calls.append((func.__name__, args))

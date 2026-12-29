@@ -8,7 +8,7 @@ Handles all port-related operations for Docker Controller Bot
 
 import socket
 import random
-from typing import Tuple, List, Dict, Set, Optional
+from typing import Any, Tuple, List, Dict, Set, Optional
 
 import host_registry
 
@@ -154,7 +154,7 @@ class PortManager:
                 return "its own" if own_process in result.output else "other"
         return None
 
-    def check_port_availability(self, port_number: int, manager=None) -> Tuple[bool, str, Optional[str]]:
+    def check_port_availability(self, port_number: int, manager=None) -> Tuple[bool, str, Optional[Any]]:
         """
         Check if a specific port is available
 
@@ -162,10 +162,10 @@ class PortManager:
             port_number: Port number to check
 
         Returns:
-            Tuple of (is_available, message_key, container_name)
+            Tuple of (is_available, message_key, container)
             - is_available: True if port is available
             - message_key: Translation key for the message
-            - container_name: Name of container using the port (if any)
+            - container: The one using the port (if any)
 
         `manager` says which host to ask. A port is taken or free on one
         machine and says nothing about any other, so answering from the local
@@ -196,14 +196,14 @@ class PortManager:
                         except Exception:
                             listening = None
                         if listening == "its own":
-                            return (False, "ports_used_by_container", container.name)
+                            return (False, "ports_used_by_container", container)
                         taken_on_host = taken_on_host or listening is not None
                     continue
 
                 # For bridge/default network, check PortBindings
                 for first, last in self._bound_port_ranges(container):
                     if first <= port_number <= last:
-                        return (False, "ports_used_by_container", container.name)
+                        return (False, "ports_used_by_container", container)
             except Exception:
                 continue
 

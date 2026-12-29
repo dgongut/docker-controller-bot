@@ -127,6 +127,14 @@ def cb_hostUpdates(ctx):
 	"""The updates waiting on a host, from their number in /list, which stays: they are a list of their own."""
 	core.send_host_updates(ctx.value)
 
+@callback(name="hostPicker", params=("action", "value"), keeps_message=True, once=True)
+def cb_hostPicker(ctx):
+	"""The containers of a host that can be stopped, or started, from their number in /list, which stays."""
+	if ctx.action in core.PICKER_ACTIONS:
+		core.send_host_picker(ctx.action, ctx.value)
+	else:
+		core.dead_end(get_text("error_invalid_selection"), back=None)
+
 @callback(name="pickAgain", params=("action",))
 def cb_pickAgain(ctx):
 	"""What pickFrom was before it said of which container."""
@@ -141,6 +149,14 @@ def cb_pickFrom(ctx):
 	"""Back from a container's log, or its files, to the list it was picked from, where it was."""
 	if ctx.action in core.PICKER_ACTIONS:
 		core.send_picker(ctx.action, host_id=core.ref_host(ctx.value), acted=[ctx.value])
+	else:
+		core.dead_end(get_text("error_invalid_selection"), back=None)
+
+@callback(name="pickProject", params=("action", "containerName"), project_arg=True)
+def cb_pickProject(ctx):
+	"""Back from what was done with a whole project to the list it is in, with it unfolded."""
+	if ctx.action in core.PICKER_ACTIONS:
+		core.send_picker(ctx.action, host_id=ctx.hostId, project=ctx.containerName)
 	else:
 		core.dead_end(get_text("error_invalid_selection"), back=None)
 
@@ -162,7 +178,7 @@ def cb_infoLogs(ctx):
 @callback(name="noticeLogs", params=("containerId",), keeps_message=True, once=True)
 def cb_noticeLogs(ctx):
 	"""The log of a container from the notice that it failed, which stays: it says when it did."""
-	core.logs(ctx.containerId, ctx.containerName)
+	core.logs(ctx.containerId, ctx.containerName, back="")
 
 @callback(
 	name='infoSetUpdates',
@@ -245,7 +261,7 @@ def cb_confirmUpdate(ctx):
 	params=('containerId',),
 )
 def cb_checkUpdate(ctx):
-	core.manager_for(ctx.containerId).force_check_update(core.ref_id(ctx.containerId))
+	core.manager_for(ctx.containerId).force_check_update(core.ref_id(ctx.containerId), back=core.picker_again("CheckUpdate", ctx.containerId))
 
 @callback(
 	name='checkUpdateWholeProject',
@@ -254,7 +270,7 @@ def cb_checkUpdate(ctx):
 )
 def cb_checkUpdateWholeProject(ctx):
 	"""Every container of a project, answered in one message."""
-	core.check_project_updates(ctx.containerName, ctx.hostId)
+	core.check_project_updates(ctx.containerName, ctx.hostId, back=f"pickProject|CheckUpdate|{core.register_project_hash(ctx.containerName, ctx.hostId)}")
 
 @callback(
 	name='update',
@@ -278,6 +294,11 @@ def cb_updateAll(ctx):
 @callback(name="checkAll")
 def cb_checkAll(ctx):
 	core.check_all_updates()
+
+@callback(name="pickAll", params=("action",))
+def cb_pickAll(ctx):
+	"""Every container there is, from the list to pick one of them: only for checking."""
+	core.check_all_updates(back="pickAgain|CheckUpdate")
 
 @callback(name="tagsAll", params=("containerId",))
 def cb_tagsAll(ctx):
@@ -767,7 +788,7 @@ def cb_settingsToggle(ctx):
 		store.toggle(f"bot.{ctx.field}")
 		if ctx.field == "telemetry" and not store.get("bot.telemetry"):
 			core.telemetry_client.forget()
-		core.render_settings(ctx.chatId, ctx.messageId, core.SETTINGS_TOGGLE_SCREEN.get(ctx.field, "main"))
+		core.render_settings(ctx.chatId, ctx.messageId, core.SETTINGS_TOGGLE_SCREEN.get(ctx.field, "main"), opens=False)
 	else:
 		core.warning(f"Ignored toggle of unknown setting: {ctx.field}")
 
@@ -848,6 +869,9 @@ def cb_ctrToggle(ctx):
 		current["items"][index] = data["items"][index]
 		core.save_container_list(ctx.chatId, ctx.messageId, current)
 	_text, markup = core.build_settings_containers_list(current)
+	if core.moved_on(ctx.chatId, ctx.messageId):
+		core.answer_callback_quietly(ctx.call.id)
+		return
 	core.repaint_markup(ctx.call.id, ctx.chatId, ctx.messageId, markup, alert=refused)
 
 @callback(
@@ -904,7 +928,7 @@ def cb_settingsTelemetry(ctx):
 )
 def cb_telemetryShow(ctx):
 	text, markup = core.build_telemetry_preview()
-	core.edit_message_text(text, ctx.chatId, ctx.messageId, reply_markup=markup)
+	core.edit_message_text(text, ctx.chatId, ctx.messageId, reply_markup=markup, opens=True)
 
 @callback(
 	name='telemetryAccept',
@@ -1018,7 +1042,6 @@ def cb_settingsAskChannel(ctx):
 def cb_settingsClearChannel(ctx):
 	store.set("bot.notification_channel", "")
 	core.render_settings(ctx.chatId, ctx.messageId)
-	core.send_message(message=get_text("settings_channel_cleared"))
 
 @callback(
 	name='cancelTextInput',
@@ -1045,6 +1068,11 @@ def cb_startMenu(ctx):
 def cb_startCategory(ctx):
 	"""Back from a command to the menu, with the category it is in unfolded."""
 	core.render_start_menu(ctx.chatId, ctx.messageId, ctx.value)
+
+@callback(name="startHosts", keeps_message=True)
+def cb_startHosts(ctx):
+	"""The hosts, from how many there are in the menu."""
+	core.render_start_hosts(ctx.chatId, ctx.messageId)
 
 @callback(
 	name='startCommand',
@@ -1142,21 +1170,40 @@ def cb_pickPage(ctx):
 
 @callback(name="settingsHosts", keeps_message=True)
 def cb_settingsHosts(ctx):
-	core.render_settings(ctx.chatId, ctx.messageId, "hosts")
+	core.render_hosts(ctx.chatId, ctx.messageId)
 
 
 @callback(name="settingsHost", params=("value",), keeps_message=True)
 def cb_settingsHost(ctx):
 	"""
-	One host's screen. Doubles as the "test again" button: rebuilding the
-	screen re-runs the check, so there is nothing extra to wire up.
+	One host's screen. Building it runs the check, which is also what
+	settingsHost of an older message did as its "test again" button.
+	"""
+	paint_host(ctx, opens=True)
+
+
+def paint_host(ctx, opens=False):
+	"""
+	A host's screen on its message, or the list when it is gone. What it says,
+	or None when the message had moved on by the time the host answered.
 	"""
 	built = core.build_settings_host(ctx.value)
+	if (core.superseded if opens else core.moved_on)(ctx.chatId, ctx.messageId):
+		return None
 	if not built:
 		core.render_settings(ctx.chatId, ctx.messageId, "hosts")
-		return
+		return None
 	text, markup = built
-	core.edit_message_text(text, ctx.chatId, ctx.messageId, reply_markup=markup)
+	core.edit_message_text(text, ctx.chatId, ctx.messageId, reply_markup=markup, opens=opens)
+	return text
+
+
+@callback(name="settingsHostTest", params=("value",), keeps_message=True, answer_immediately=False)
+def cb_settingsHostTest(ctx):
+	"""Tests a host again. Answered with how it went: the screen says the same as before nearly always, and the tap seemed to do nothing."""
+	painted = paint_host(ctx) or ""
+	said = next((key for key in ("settings_host_ok", "settings_host_failed") if get_text(key) in painted), None)
+	core.answer_callback_quietly(ctx.call.id, text=get_text(said) if said else None)
 
 
 @callback(name="settingsHostAdd", keeps_message=False)
@@ -1204,15 +1251,8 @@ def cb_settingsHostPause(ctx):
 			# there is a process, and a host paused for a week would hold it
 			# for a week.
 			core.disconnect_host(ctx.value)
-		core.send_message(message=get_text(
-			"settings_host_paused_done" if paused else "settings_host_resumed_done",
-			core.host_alias(ctx.value)))
-	built = core.build_settings_host(ctx.value)
-	if not built:
-		core.render_settings(ctx.chatId, ctx.messageId, "hosts")
-		return
-	text, markup = built
-	core.edit_message_text(text, ctx.chatId, ctx.messageId, reply_markup=markup)
+	# Its screen says which of the two it is.
+	paint_host(ctx)
 
 
 @callback(name="settingsHostRemove", params=("value",), keeps_message=True)
@@ -1222,11 +1262,12 @@ def cb_settingsHostRemove(ctx):
 		core.render_settings(ctx.chatId, ctx.messageId, "hosts")
 		return
 	text, markup = built
-	core.edit_message_text(text, ctx.chatId, ctx.messageId, reply_markup=markup)
+	core.edit_message_text(text, ctx.chatId, ctx.messageId, reply_markup=markup, opens=True)
 
 
 @callback(name="settingsHostRemoveConfirm", params=("value",), keeps_message=True)
 def cb_settingsHostRemoveConfirm(ctx):
+	said = []
 	alias = core.host_alias(ctx.value)
 	orphaned = core.schedule_manager.on_host(ctx.value)
 	if host_registry.remove_host(ctx.value):
@@ -1235,7 +1276,7 @@ def cb_settingsHostRemoveConfirm(ctx):
 		# if the same id ever comes back. Only this host's: the rest of the
 		# fleet has no reason to reconnect because one of them was removed.
 		core.forget_manager(ctx.value)
-		core.send_message(message=get_text("settings_host_removed", alias))
+		said.append(get_text("settings_host_removed", alias))
 		# Switched off rather than deleted: moving one to another host and
 		# switching it back on is a couple of taps, while a cron and a command
 		# typed long ago are gone for good.
@@ -1245,8 +1286,8 @@ def cb_settingsHostRemoveConfirm(ctx):
 				names.append(task["name"])
 		if names:
 			listed = core.bullets(f"<b>{html.escape(name)}</b>" for name in names)
-			core.send_message(message=get_text("settings_host_schedules_disabled", listed))
-	core.render_settings(ctx.chatId, ctx.messageId, "hosts")
+			said.append(get_text("settings_host_schedules_disabled", listed))
+	core.render_settings(ctx.chatId, ctx.messageId, "hosts", prefix="\n\n".join(said))
 
 
 @callback(name="muteFor", params=("value",))

@@ -294,8 +294,21 @@ class ComposeGenerator:
 				mount_tmpfs.append(f"{target}:{','.join(flags)}" if flags else target)
 				continue
 			seen_targets.add(target)
-			if _is_named_volume(source):
+			kind = mount.get("Type") or "volume"
+			if kind != "image" and _is_named_volume(source):
 				self._named_volumes.add(source)
+			own = {"subpath": (mount.get(f"{kind.capitalize()}Options") or {}).get("Subpath"),
+					"nocopy": (mount.get("VolumeOptions") or {}).get("NoCopy")}
+			own = {option: value for option, value in own.items() if value}
+			if source and (kind == "image" or own):
+				# What the short syntax has no place for: an image was taken
+				# for a volume with its name, and a part of a volume for all
+				# of it.
+				entry = {"type": kind, "source": source, "target": target}
+				self._set(entry, "read_only", bool(mount.get("ReadOnly")))
+				self._set(entry, kind, own)
+				volumes.append(entry)
+				continue
 			entry = f"{source}:{target}" if source else target
 			propagation = (mount.get("BindOptions") or {}).get("Propagation")
 			options = [option for option in ("ro" if mount.get("ReadOnly") else "", propagation if propagation != "rprivate" else "") if option]
@@ -332,7 +345,9 @@ class ComposeGenerator:
 				# A wildcard host IP is the default, spelling it out adds nothing
 				if host_ip and host_ip not in ("0.0.0.0", "::"):
 					# With no port on the host its place is left empty, or the
-					# address is read as the port.
+					# address is read as the port. And one of IPv6 goes in
+					# brackets, or where it ends cannot be told.
+					host_ip = f"[{host_ip}]" if ":" in host_ip else host_ip
 					entry = f"{host_ip}:{entry}" if host_port else f"{host_ip}::{entry}"
 				if protocol and protocol != "tcp":
 					entry = f"{entry}/{protocol}"

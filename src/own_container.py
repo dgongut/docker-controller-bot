@@ -70,6 +70,21 @@ OWN_MOUNT_POINTS = ("/etc/hostname", "/etc/resolv.conf", "/etc/hosts")
 _ID = re.compile(r"\b[0-9a-f]{64}\b")
 
 
+def _own_id(path):
+	"""
+	The id of the container a path is of, or None: the last one in it. In a
+	Docker inside another, its containers are kept in a volume of the outer
+	one, whose name is 64 hex characters too when nobody gave it one:
+
+	    /docker/volumes/<volume>/_data/containers/<id>/hostname
+
+	Taken for the container, the bot did not know itself, and stopped halfway
+	through its own update.
+	"""
+	found = _ID.findall(path)
+	return found[-1] if found else None
+
+
 def _ids_from_mountinfo(text):
 	"""Container ids from the lines that land on Docker's own files."""
 	found = []
@@ -81,9 +96,9 @@ def _ids_from_mountinfo(text):
 		host_side, mount_point = fields[3], fields[4]
 		if mount_point not in OWN_MOUNT_POINTS:
 			continue
-		match = _ID.search(host_side)
-		if match:
-			by_point.setdefault(mount_point, match.group(0))
+		identifier = _own_id(host_side)
+		if identifier:
+			by_point.setdefault(mount_point, identifier)
 	# In the order OWN_MOUNT_POINTS declares, so the most specific wins.
 	for point in OWN_MOUNT_POINTS:
 		found.append(by_point.get(point))
@@ -99,9 +114,9 @@ def _ids_from_cgroup(text):
 	"""
 	found = []
 	for line in text.splitlines():
-		match = _ID.search(line)
-		if match:
-			found.append(match.group(0))
+		identifier = _own_id(line)
+		if identifier:
+			found.append(identifier)
 	return list(dict.fromkeys(found))
 
 

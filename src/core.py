@@ -7,6 +7,7 @@ import hashlib
 import html
 import ipaddress
 import io
+import itertools
 import json
 import math
 import os
@@ -53,7 +54,7 @@ from i18n import get_text, language
 from logger import debug, error, forget_failures, recent_failures, warning
 from message_queue import MessageQueue
 
-VERSION = "5.9.0"
+VERSION = "5.9.1"
 
 _unmute_timer = None
 _mute_lock = threading.Lock()  # Lock for thread-safe mute timer operations
@@ -158,6 +159,8 @@ def clear_reply_context():
 	_reply_context.start_menu = None
 	_reply_context.vacant = None
 	_reply_context.pressed = None
+	_reply_context.press = None
+	_reply_context.pressed_screen = None
 	_reply_context.not_found = None
 
 def reply_target():
@@ -304,6 +307,9 @@ def sends_silently():
 # first message sent to that chat while the same press is handled is painted
 # on it, and it is only deleted if nothing was.
 #
+# Unless something else has been opened on it since, as moved_on says. Then
+# what comes is sent, and the message is left alone.
+#
 # Not when a question is answered by typing. Whoever writes is at the end of
 # the chat, and with notifications arriving meanwhile the question can be far
 # above: it is deleted, and what follows is sent.
@@ -312,7 +318,7 @@ def leave_message(message_id, chat_id=None):
 	"""Leaves a message for the next one to be painted on, instead of deleting it."""
 	if chat_id is None:
 		chat_id = get_reply_chat_id()
-	if not message_id:
+	if not message_id or moved_on(chat_id, message_id):
 		return
 	if getattr(_reply_context, "chat_id", None) is None:
 		# Outside of a handler nobody would delete it if nothing took its place.
@@ -325,6 +331,8 @@ def leave_message(message_id, chat_id=None):
 
 def leave_screen(chat_id, message_id):
 	"""Leaves a screen a button was pressed on for whatever that opens, painted on it."""
+	if moved_on(chat_id, message_id):
+		return
 	# Opened from /start: what replaces it still goes back there. One in
 	# several pieces has it noted on the last.
 	origin = next(filter(None, (start_origin(chat_id, piece) for piece in (message_id, *companions(chat_id, message_id)))), None)
@@ -342,6 +350,9 @@ def take_vacant_message(chat_id=None):
 	if not vacant or (chat_id is not None and str(vacant[0]) != str(chat_id)):
 		return None
 	_reply_context.vacant = None
+	if moved_on(*vacant):
+		return None
+	_paints_its_own(*vacant)
 	return vacant
 
 def drop_vacant_message():
@@ -482,6 +493,75 @@ def shown_text(chat_id, message_id):
 	with _left_lock:
 		return _shown.get((str(chat_id), message_id))
 
+# Which screen each message shows: a number that changes every time another one
+# is opened on it, and the press that did, as (its number, its button). Not when
+# the same is painted again: a log being followed or a list that shows what was
+# done from it are still what was pressed.
+_screens = collections.OrderedDict()
+SCREENS_KEPT = 1000
+_screen_numbers = itertools.count(1)
+
+def note_screen(chat_id, message_id, press=None):
+	"""Another screen on a message, opened by `press`; or none any more, having been closed."""
+	with _left_lock:
+		_screens.pop((str(chat_id), message_id), None)
+		number = next(_screen_numbers)
+		_screens[(str(chat_id), message_id)] = number, press or (number, None)
+		while len(_screens) > SCREENS_KEPT:
+			_screens.popitem(last=False)
+
+def screen_of(chat_id, message_id):
+	"""The screen on a message, as (its number, the press that opened it)."""
+	with _left_lock:
+		return _screens.get((str(chat_id), message_id), (0, (0, None)))
+
+def note_press(chat_id, message_id, data):
+	"""
+	Keeps which button is being attended, when it was pressed and on what
+	screen. Again for one that had to wait its turn, and is for whatever is
+	there by then.
+	"""
+	_reply_context.press = next(_screen_numbers), data
+	_reply_context.pressed_screen = screen_of(chat_id, message_id)[0]
+
+def pressed_by():
+	"""The press being attended, for note_screen, or None outside of one."""
+	return getattr(_reply_context, "press", None)
+
+def _another_screen(chat_id, message_id, pressed, press):
+	"""
+	Whether a message shows another screen than the one numbered `pressed`.
+	What the same button opened is not: pressed again because it was taking
+	long, it is painted over itself, and not left there twice.
+	"""
+	number, (_when, data) = screen_of(chat_id, message_id)
+	return number != pressed and not (press and data is not None and data == press[1])
+
+def moved_on(chat_id, message_id):
+	"""
+	Whether the message whose button is being attended shows another screen by
+	now, or has been closed. Asked before painting on it what a slow host has
+	answered: it covered whatever had been opened meanwhile, a question waiting
+	to be typed an answer included. Not once what was pressed has been painted:
+	from there on the message is its own.
+	"""
+	pressed = getattr(_reply_context, "pressed_screen", None)
+	return pressed is not None and _pressed_message(chat_id, message_id) is not None and _another_screen(chat_id, message_id, pressed, pressed_by())
+
+def superseded(chat_id, message_id):
+	"""
+	Whether something pressed later on the same message is already on it, for
+	what goes from a screen to another in its place: the last one pressed is
+	the one that stays, whichever ends first.
+	"""
+	press = pressed_by()
+	return press is not None and _pressed_message(chat_id, message_id) is not None and screen_of(chat_id, message_id)[1][0] > press[0]
+
+def _paints_its_own(chat_id, message_id):
+	"""Notes that what was pressed is painted on its message from here on; see moved_on."""
+	if _pressed_message(chat_id, message_id):
+		_reply_context.pressed_screen = None
+
 def keep_pressed_screen(chat_id, message_id):
 	"""Keeps what the message being pressed shows, to paint it again. False when it has no buttons to go back to."""
 	pressed = _pressed_message(chat_id, message_id)
@@ -534,6 +614,7 @@ def render_previous_screen(chat_id, message_id):
 								load_update_page(chat_id, message_id), at_once=previous.get("at_once"))
 	if "toggleUpdate|" in f'{previous["text"]}{previous["rows"]}' and repaint_update_list_whole(chat_id, message_id):
 		# As it is now, and not as it was pressed: another may have ticked some.
+		note_screen(chat_id, message_id, pressed_by())
 		return True
 	if previous.get("info"):
 		write_cache_item(_info_key(chat_id, message_id), previous["info"])
@@ -541,7 +622,7 @@ def render_previous_screen(chat_id, message_id):
 		[InlineKeyboardButton(text, callback_data=data, style=style) if data
 			else buttons.copy_button(text, *copied) or buttons.disabled_button(text) for text, data, style, *copied in row]
 		for row in previous["rows"]])
-	edit_message_text(previous["text"], chat_id, message_id, reply_markup=markup)
+	edit_message_text(previous["text"], chat_id, message_id, reply_markup=markup, opens=True)
 	return True
 
 
@@ -713,24 +794,23 @@ class DockerManager:
 			if is_own_container(self.host_id, container_id, container_name):
 				return get_text("error_can_not_do_that")
 			container = self.client.containers.get(container_id)
+			ref = make_ref(self.host_id, container_id)
 			if not from_schedule and container.status in ("exited", "dead", "created"):
 				# Docker takes it, does nothing and tells nobody: said here, or
 				# the "stopping…" just went away.
-				replace_message(action_lines.take(self.host_id, container_name),
-								f'{host_label(self.host_id)}{get_text("already_stopped", container_name)}')
+				answer_in_place(ref, container_name, "already_stopped")
 				return None
 			between_attempts = container.status == "restarting"
 			stop_container(container)
 			if between_attempts:
 				# Docker sends no event of this one: it was not running.
 				event_monitors.forget_loop(self.host_id, container_name)
-				tell_in_place(self.host_id, container_name, container.labels, "stopped_container", asked=not from_schedule)
+				tell_in_place(ref, container_name, container.labels, "stopped_container", asked=not from_schedule)
 				return None
 			# Send confirmation only for manual commands when the event monitor
 			# will not: muted, or a container whose notifications leave this out
 			if from_schedule is False and (is_muted() or notification_level(self.host_id, container_name, container.labels)[0]):
-				replace_message(action_lines.take(self.host_id, container_name),
-								f'{host_label(self.host_id)}{get_text("stopped_container", container_name)}')
+				answer_in_place(ref, container_name, "stopped_container")
 			return None
 		except Exception as e:
 			error(f"Could not stop container {container_name}. Error: [{e}]")
@@ -741,7 +821,7 @@ class DockerManager:
 			if is_own_container(self.host_id, container_id, container_name):
 				return get_text("error_can_not_do_that")
 			container = self.client.containers.get(container_id)
-			with told_as_one_restart(self.host_id, container_name, container.labels, asked=not from_schedule):
+			with told_as_one_restart(make_ref(self.host_id, container_id), container_name, container.labels, asked=not from_schedule):
 				# With the time to stop it asked for: left out, the SDK says ten
 				# seconds, and a database that needs a minute was killed.
 				container.restart(timeout=stop_grace(container))
@@ -755,21 +835,20 @@ class DockerManager:
 			if is_own_container(self.host_id, container_id, container_name):
 				return get_text("error_can_not_do_that")
 			container = self.client.containers.get(container_id)
+			ref = make_ref(self.host_id, container_id)
 			if container.status == "paused":
 				# Docker refuses to start one: what it needs is to go on.
 				container.unpause()
-				tell_in_place(self.host_id, container_name, container.labels, "resumed_container", asked=not from_schedule)
+				tell_in_place(ref, container_name, container.labels, "resumed_container", asked=not from_schedule)
 				return None
 			if not from_schedule and container.status == "running":
-				replace_message(action_lines.take(self.host_id, container_name),
-								f'{host_label(self.host_id)}{get_text("already_running", container_name)}')
+				answer_in_place(ref, container_name, "already_running")
 				return None
 			container.start()
 			# Send confirmation only for manual commands when the event monitor
 			# will not: muted, or a container whose notifications leave this out
 			if from_schedule is False and (is_muted() or notification_level(self.host_id, container_name, container.labels)[0]):
-				replace_message(action_lines.take(self.host_id, container_name),
-								f'{host_label(self.host_id)}{get_text("started_container", container_name)}')
+				answer_in_place(ref, container_name, "started_container")
 			return None
 		except Exception as e:
 			error(f"Could not start container {container_name}. Error: [{e}]")
@@ -876,17 +955,21 @@ class DockerManager:
 
 			# Each service with its state and image, and what it depends on
 			services, dependencies = [], []
-			for service_name, container in project_containers_in_order(project_info):
+			listed = project_containers_in_order(project_info)
+			# A service of several replicas is not one of them, and opens none.
+			refs = {name: container_ref(self.host_id, container) for name, container in listed}
+			for service_name, container in listed:
 				# Shortened when it is too long
 				image = container.attrs.get('Config', {}).get('Image', 'N/A')
 				image = image if len(image) <= 30 else image[:27] + "..."
 				services.append(f"{get_status_emoji(container.status, container.name, container, self.host_id)} "
-								f"{buttons.link(service_name, f'open|{container_ref(self.host_id, container)}')}<br>{html.escape(image)}")
+								f"{named(refs[service_name], service_name)}<br>{html.escape(image)}")
 				# Only their names: the label also carries under what condition
 				depends_on = self.compose_manager.get_service_dependencies(container)
 				if depends_on:
 					# Once for a service, however many replicas it has.
-					depends = f"{html.escape(ComposeDetector.get_service_name(container) or service_name)} → {html.escape(', '.join(depends_on))}"
+					service = ComposeDetector.get_service_name(container) or service_name
+					depends = f"{named(refs.get(service), service)} → {', '.join(named(refs.get(name), name) for name in depends_on)}"
 					if depends not in dependencies:
 						dependencies.append(depends)
 			parts += [title(f'📋 {get_text("project_services_list")}', 3), bullets(services),
@@ -980,6 +1063,11 @@ class DockerManager:
 				# thirty seconds rather than ten minutes.
 				client = self.update_client()
 				container = through(client, self.client.containers.get(container_id))
+				if might_be_the_bot(self.host_id, container_image(container)):
+					# The last moment to notice: from here on it is stopped,
+					# and the bot with it, with nobody left to start the new one.
+					warning(f"Not updating {container_name}: it might be me, and I cannot tell")
+					return get_text("error_update_maybe_the_bot", container_name)
 
 				# Extract all configuration from current container
 				config = extract_container_config(container, tag)
@@ -1049,7 +1137,7 @@ class DockerManager:
 			# and shows it there.
 			return get_text("error_updating_container", container_name)
 
-	def force_check_update(self, container_id):
+	def force_check_update(self, container_id, back=None):
 		"""
 		/checkupdate on one container: asks the registry now and answers with
 		the update and its button, or that it is up to date.
@@ -1059,7 +1147,12 @@ class DockerManager:
 		"downloading" line away and answer nothing. And it leaves what was
 		known as it was, as the periodic one does: forgotten, an update already
 		announced was announced again by the next check that worked.
+
+		`back` is what goes back to the list it was picked from, whose place
+		the answer takes: without it, checking the next one was typing the
+		command again. Asked for by its name there is no list.
 		"""
+		out = lambda markup=None: _add_navigation(markup or InlineKeyboardMarkup(row_width=1), back) if back else markup
 		loading_msg = None
 		container = None
 		image_with_tag = ''
@@ -1080,18 +1173,23 @@ class DockerManager:
 				markup = InlineKeyboardMarkup(row_width = 1)
 				markup.add(InlineKeyboardButton(get_text("button_update"), callback_data=f"confirmUpdate|{container_ref(self.host_id, container)}", style=buttons.BLUE))
 				sent_message = send_message(
-					message=f'{get_text("available_update")}\n{by_host([(self.host_id, container_line(container.name, *versions))])}',
-					reply_markup=markup)
+					message=f'{get_text("available_update")}\n{by_host([(self.host_id, container_line(container.name, *versions, opens=f"confirmUpdate|{container_ref(self.host_id, container)}"))])}',
+					reply_markup=out(markup))
 				# Save container cache for this notification
 				if sent_message:
 					save_container_cache(sent_message.chat.id, sent_message.message_id, [container], self.host_id)
 			else:
-				send_message(message=f'{host_label(self.host_id)}{get_text("already_updated", container.name)}')
+				ref = container_ref(self.host_id, container)
+				sent_message = send_message(message=f'{host_label(self.host_id)}{get_text("already_updated", named(ref, container.name))}', reply_markup=out())
+				if sent_message:
+					save_container_cache(sent_message.chat.id, sent_message.message_id, [container], self.host_id)
+				if sent_message and back:
+					note_trail(sent_message, [["picked", "CheckUpdate", ref]])
 		except Exception as e:
 			error(f"Could not check update for {getattr(container, 'name', container_id)} "
 				  f"({image_with_tag or '?'}) on {self.alias}: [{e}]")
 			if image_with_tag:
-				send_message(message=f'{host_label(self.host_id)}{get_text("error_pulling_image", image_with_tag)}')
+				send_message(message=f'{host_label(self.host_id)}{get_text("error_pulling_image", image_with_tag)}', reply_markup=out())
 
 	def delete(self, container_id, container_name):
 		try:
@@ -1507,18 +1605,19 @@ def bot_shares_namespace_with(owner, container):
 	namespace, and the bot cannot recreate itself halfway through a job: it
 	would stop, and nothing would start it again. Left alone instead, it would
 	keep running inside a namespace that is gone, without a network to reach
-	Telegram by.
+	Telegram by. Without knowing which one it is, any that might be.
 	"""
 	if owner.host_id != host_registry.local_host_id():
 		return False
 	try:
 		own = own_container()
-		bot = owner.client.containers.get(own[1] if own else own_container_name())
+		bots = [owner.client.containers.get(own[1])] if own else [
+			candidate for candidate in owner.client.containers.list(ignore_removed=True)
+			if candidate.name == CONTAINER_NAME or might_be_the_bot(owner.host_id, container_image(candidate))]
 	except Exception:
 		return False
 	refs = {f"container:{container.id}", f"container:{container.id[:12]}"}
-	host_config = bot.attrs.get("HostConfig") or {}
-	return any((host_config.get(field) or "") in refs for field, _ in _NAMESPACE_HOSTCONFIG_FIELDS)
+	return any(((bot.attrs.get("HostConfig") or {}).get(field) or "") in refs for bot in bots for field, _ in _NAMESPACE_HOSTCONFIG_FIELDS)
 
 
 def own_container_name():
@@ -1962,24 +2061,36 @@ class OwnRestarts:
 own_restarts = OwnRestarts()
 
 
-def tell_in_place(host_id, name, labels, key, asked=False, restart=False):
+def named(ref, name):
+	"""A container's name in a text. It opens its /info when it is known which one it is: `ref` is None when not."""
+	return buttons.link(name, _opens_info(ref)) if ref else html.escape(str(name))
+
+
+def answer_in_place(ref, name, key, restart=False):
+	"""Says how it went to whoever asked for something of a container, on the line saying it was being done."""
+	host_id = ref_host(ref)
+	replace_message(action_lines.take(host_id, name, restart=restart), f"{host_label(host_id)}{get_text(key, named(ref, name))}")
+
+
+def tell_in_place(ref, name, labels, key, asked=False, restart=False):
 	"""
 	Says what the bot has just done to a container that the monitor does not
 	tell by itself, where its notifications go. Muted, or with notifications
 	that leave it out, only whoever `asked` for this very container is told.
 	Without a sound: what makes it, when something fails, is the error.
 	"""
-	message = f"{host_label(host_id)}{get_text(key, name)}"
+	host_id = ref_host(ref)
+	message = f"{host_label(host_id)}{get_text(key, named(ref, name))}"
 	with sounding(False):
 		if not is_muted() and not notification_level(host_id, name, labels)[0]:
 			with outside_of_the_answer():
 				replace_message(action_lines.take(host_id, name, notice_place(), restart=restart), message,
-								send=lambda text: send_message(chat_id=notice_chat(), message=text))
+								send=lambda text: send_message_to_notification_channel(message=text))
 		elif asked:
-			replace_message(action_lines.take(host_id, name, restart=restart), message)
+			answer_in_place(ref, name, key, restart=restart)
 
 
-def tell_restart(restart, host_id, name, labels, went_well, asked=False):
+def tell_restart(restart, ref, name, labels, went_well, asked=False):
 	"""
 	Ends a restart of own_restarts and says how it went: that it restarted or,
 	when it did not come back, that it stopped, which the monitor had left out.
@@ -1988,19 +2099,19 @@ def tell_restart(restart, host_id, name, labels, went_well, asked=False):
 		own_restarts.done(restart)
 	elif not own_restarts.failed(restart):
 		return
-	tell_in_place(host_id, name, labels, "restarted_container" if went_well else "stopped_container", asked, restart=True)
+	tell_in_place(ref, name, labels, "restarted_container" if went_well else "stopped_container", asked, restart=True)
 
 
 @contextlib.contextmanager
-def told_as_one_restart(host_id, name, labels, asked=False):
+def told_as_one_restart(ref, name, labels, asked=False):
 	"""Around restarting a container: it is told as that, and not as a stop and a start."""
-	restart = own_restarts.begin(host_id, name)
+	restart = own_restarts.begin(ref_host(ref), name)
 	try:
 		yield
 	except Exception:
-		tell_restart(restart, host_id, name, labels, went_well=False, asked=asked)
+		tell_restart(restart, ref, name, labels, went_well=False, asked=asked)
 		raise
-	tell_restart(restart, host_id, name, labels, went_well=True, asked=asked)
+	tell_restart(restart, ref, name, labels, went_well=True, asked=asked)
 
 
 # How long after a container starts Docker may take to note that it did. A few
@@ -2048,7 +2159,7 @@ class DockerEventMonitor:
 		self._replaying_before = None
 		self.thread = None
 		self.restart_loops = RestartLoopTracker(
-			lambda key, name: self._announce(get_text(key, name), about="loop", name=name,
+			lambda key, name: self._announce(get_text(key, self._named(name)), about="loop", name=name,
 											**self._offer(self._ids.get(name), name, "stop") if key == "restart_loop" else {}),
 			restarts_itself=self._restarts_itself)
 		# The id of each container seen starting or stopping, for the notices
@@ -2250,11 +2361,11 @@ class DockerEventMonitor:
 		# the end of one. Every health message is one of those.
 		problem = False
 		if action == "start":
-			message = get_text("started_container", container_name)
+			message = get_text("started_container", self._named(container_name, container_id))
 		elif action == "die":
 			message, detail, may_be_oom, problem = self._death_message(container_name, attributes, container_id)
 		elif action == "create" and store.get("bot.extended_messages"):
-			message = get_text("created_container", container_name)
+			message = get_text("created_container", self._named(container_name, container_id))
 		elif action.startswith("health_status"):
 			status = action.split(":", 1)[1].strip() if ":" in action else attributes.get("health_status", "")
 			message, detail = self._health_message(container_name, status, container_id)
@@ -2323,15 +2434,15 @@ class DockerEventMonitor:
 		wrote. Out of memory is told apart, because the fix is a different one:
 		known when its "oom" came first, still possible on a 137 (SIGKILL).
 		"""
-		oom = self._oom.pop(name, None)
+		oom, shown = self._oom.pop(name, None), self._named(name, container_id)
 		if oom is not None and time.time() - oom <= self.OOM_SECONDS:
-			return get_text("container_oom", name), None, False, True
+			return get_text("container_oom", shown), None, False, True
 		if self.restart_loops.stopped_on_purpose(name):
-			return get_text("stopped_container", name), None, False, False
+			return get_text("stopped_container", shown), None, False, False
 		code = str(attributes.get('exitCode', '')).strip()
 		if code in ("", "0"):
-			return get_text("container_finished" if code == "0" else "stopped_container", name), None, False, False
-		return (get_text("container_failed", name, describe_exit_code(code)), self._last_logs(container_id),
+			return get_text("container_finished" if code == "0" else "stopped_container", shown), None, False, False
+		return (get_text("container_failed", shown, describe_exit_code(code)), self._last_logs(container_id),
 				code == "137", True)
 
 	def _offer(self, container_id, name, action):
@@ -2348,6 +2459,11 @@ class DockerEventMonitor:
 					InlineKeyboardButton(get_text(CONTAINER_ACTIONS[action]), callback_data=f"act|{action}|{ref}",
 										style=buttons.GREEN if action == "run" else None))
 		return {"offer": (ref, name, markup)}
+
+	def _named(self, name, container_id=None):
+		"""A container's name for a notice, by the id its event brought or the last one it had: without either, it opens nothing."""
+		container_id = container_id or self._ids.get(name)
+		return named(make_ref(self.host_id, container_id) if container_id else None, name)
 
 	def _hold_death(self, name, message, notice):
 		"""
@@ -2384,7 +2500,7 @@ class DockerEventMonitor:
 		timer.cancel()
 		if oom:
 			# What it last wrote says nothing of this one.
-			message, notice = get_text("container_oom", name), {**notice, "detail": None}
+			message, notice = get_text("container_oom", self._named(name)), {**notice, "detail": None}
 		self._announce(message, **notice)
 		return True
 
@@ -2400,10 +2516,10 @@ class DockerEventMonitor:
 			if name in self._unhealthy:
 				return None, None
 			self._unhealthy.add(name)
-			return get_text("container_unhealthy", name), self._last_health_output(container_id)
+			return get_text("container_unhealthy", self._named(name, container_id)), self._last_health_output(container_id)
 		if status == "healthy" and name in self._unhealthy:
 			self._unhealthy.discard(name)
-			return get_text("container_healthy_again", name), None
+			return get_text("container_healthy_again", self._named(name, container_id)), None
 		return None, None
 
 	def _restarts_itself(self, name):
@@ -3230,7 +3346,10 @@ class DockerUpdateMonitor:
 				# tag may run different architectures of it.
 				has_update, versions = registry_update(owner.client, host_id, container, image_with_tag, pulled)
 				if has_update:
-					if mode == "auto":
+					# One that might be the bot is announced instead: it would be
+					# turned down, and told so, at every pass. Not when it is
+					# known by its name: that one updates itself.
+					if mode == "auto" and (is_own_container(host_id, container.id, container.name) or not might_be_the_bot(host_id, image_with_tag)):
 						# Not here: all together at the end of the pass, in one
 						# batch. The bot among them, which updating would
 						# recreate halfway through, with the hosts after this one
@@ -3657,7 +3776,7 @@ def _interval_choices():
 def choose_update_interval(chat_id, message_id):
 	"""Switches the checks to every so many hours, the ones already set."""
 	check_by_interval()
-	render_settings(chat_id, message_id, "updates")
+	render_settings(chat_id, message_id, "updates", opens=False)
 
 def set_update_interval(chat_id, message_id, hours):
 	"""Sets the interval to one picked from the buttons, which is choosing it too."""
@@ -3670,7 +3789,7 @@ def set_update_interval(chat_id, message_id, hours):
 	else:
 		store.set("bot.check_update_every_hours", float(hours))
 		check_by_interval()
-	render_settings(chat_id, message_id, "updates")
+	render_settings(chat_id, message_id, "updates", opens=False)
 
 def _time_choices():
 	"""
@@ -3706,7 +3825,7 @@ def choose_update_times(chat_id, message_id):
 	"""
 	if kept_update_times():
 		store.set("bot.check_update_mode", "times")
-	render_settings(chat_id, message_id, "updates:times")
+	render_settings(chat_id, message_id, "updates:times", opens=False)
 
 def toggle_update_hour(call_id, chat_id, message_id, hour):
 	"""
@@ -3727,7 +3846,7 @@ def toggle_update_hour(call_id, chat_id, message_id, hour):
 		answer_callback_quietly(call_id, text=alert_text(get_text("settings_update_times_full", MAX_UPDATE_TIMES)), show_alert=True)
 		return
 	answer_callback_quietly(call_id)
-	render_settings(chat_id, message_id, "updates:times")
+	render_settings(chat_id, message_id, "updates:times", opens=False)
 
 def remove_update_time(chat_id, message_id, cron):
 	"""
@@ -3735,7 +3854,7 @@ def remove_update_time(chat_id, message_id, cron):
 	interval that is in force.
 	"""
 	drop_update_time(cron)
-	render_settings(chat_id, message_id, "updates:times")
+	render_settings(chat_id, message_id, "updates:times", opens=False)
 
 def _checks_off_warning():
 	"""What a per-container choice needs said while the checks are off."""
@@ -3945,13 +4064,15 @@ def show_settings_containers(chat_id, message_id, kind="updates"):
 	sections = hosts_with_containers()
 	answered = [entry["id"] for entry, _owner, _containers in sections]
 	sections = [section for section in sections if section[2]]
+	if superseded(chat_id, message_id):
+		return
 	if len(sections) == 1:
 		entry, _owner, containers = sections[0]
 		show_settings_containers_list(chat_id, message_id, entry["id"], containers,
 									  several_hosts=False, answered=answered, kind=kind)
 		return
 	text, markup = build_settings_containers_hosts(sections, answered, kind)
-	edit_message_text(text, chat_id, message_id, reply_markup=markup)
+	edit_message_text(text, chat_id, message_id, reply_markup=markup, opens=True)
 
 def show_settings_containers_list(chat_id, message_id, host_id, containers=None, several_hosts=True, answered=None,
 								  kind="updates"):
@@ -3968,11 +4089,13 @@ def show_settings_containers_list(chat_id, message_id, host_id, containers=None,
 			leave_message(message_id, chat_id)
 			host_is_silent(host_id, e.reason if isinstance(e, host_registry.HostUnavailable) else e)
 			return
+	if superseded(chat_id, message_id):
+		return
 	data = {"host": host_id, "kind": kind, "page": 0, "several_hosts": several_hosts,
 			"answered": answered, "items": container_list_items(containers)}
 	save_container_list(chat_id, message_id, data)
 	text, markup = build_settings_containers_list(data)
-	edit_message_text(text, chat_id, message_id, reply_markup=markup)
+	edit_message_text(text, chat_id, message_id, reply_markup=markup, opens=True)
 
 def toggle_in_container_list(data, index, mode):
 	"""
@@ -4084,7 +4207,7 @@ def build_settings_host(host_id):
 
 	markup = InlineKeyboardMarkup(row_width=1)
 	if not paused:
-		markup.add(InlineKeyboardButton(get_text("button_host_test"), callback_data=f"settingsHost|{host_id}"))
+		markup.add(InlineKeyboardButton(get_text("button_host_test"), callback_data=f"settingsHostTest|{host_id}"))
 	markup.add(InlineKeyboardButton(get_text("button_host_rename"), callback_data=f"settingsHostRename|{host_id}"))
 	# The local host has none of these: the bot itself runs on it, so it can be
 	# neither moved elsewhere, nor removed, nor left out of the sweeps.
@@ -4223,7 +4346,10 @@ def confirm_host_url(call_id, user_id, chat_id, message_id, host_id):
 		render_settings(chat_id, message_id, "hosts")
 		return
 	text, markup = built
-	edit_message_text(f"{result}\n\n{text}", chat_id, message_id, reply_markup=markup)
+	if superseded(chat_id, message_id):
+		send_message(message=result)
+		return
+	edit_message_text(f"{result}\n\n{text}", chat_id, message_id, reply_markup=markup, opens=True)
 
 def cancel_host_url(call_id, user_id, chat_id, message_id, host_id):
 	"""Drops a URL waiting for confirmation, and goes back to the host."""
@@ -4237,7 +4363,7 @@ def cancel_host_url(call_id, user_id, chat_id, message_id, host_id):
 		render_settings(chat_id, message_id, "hosts")
 		return
 	text, markup = built
-	edit_message_text(text, chat_id, message_id, reply_markup=markup)
+	edit_message_text(text, chat_id, message_id, reply_markup=markup, opens=True)
 
 def build_settings_host_remove(host_id):
 	"""Confirmation before dropping a host, since it takes its state with it."""
@@ -4315,10 +4441,31 @@ def send_settings_menu(prefix=None, screen="main"):
 		text = f"{prefix}\n\n{text}"
 	send_message(message=text, reply_markup=markup)
 
-def render_settings(chat_id, message_id, screen="main"):
-	"""Repaints an open settings screen in place."""
+def render_settings(chat_id, message_id, screen="main", prefix=None, opens=True):
+	"""
+	Paints a settings screen in place, led by what was done from it, when it
+	does not show it by itself. Without `opens` it is the one there is, again.
+	"""
 	text, markup = build_settings_screen(screen)
-	edit_message_text(text, chat_id, message_id, reply_markup=markup)
+	if opens and superseded(chat_id, message_id):
+		if prefix:
+			send_message(message=prefix)
+		return
+	edit_message_text(f"{prefix}\n\n{text}" if prefix else text, chat_id, message_id, reply_markup=markup, opens=opens)
+
+def render_hosts(chat_id, message_id, origin=None):
+	"""
+	The hosts, on a message that shows something else: `origin` is the screen
+	of /start it is, when it is one. Asking them all takes seconds with one that
+	does not answer, and nothing is painted on what was opened meanwhile.
+	"""
+	text, markup = build_settings_screen("hosts")
+	if superseded(chat_id, message_id):
+		return
+	if origin:
+		leave_command_menu(chat_id, message_id)
+		set_start_origin(chat_id, message_id, origin)
+	edit_message_text(text, chat_id, message_id, reply_markup=markup, opens=True)
 
 def build_language_keyboard(with_back=True, mark_current=True):
 	"""
@@ -4344,7 +4491,7 @@ def build_language_keyboard(with_back=True, mark_current=True):
 def show_settings_language(chat_id, message_id):
 	"""Language picker reached from the settings menu."""
 	edit_message_text(title(get_text("button_settings_language")), chat_id, message_id,
-					reply_markup=build_language_keyboard())
+					reply_markup=build_language_keyboard(), opens=True)
 
 def ask_initial_language():
 	"""
@@ -4368,7 +4515,7 @@ def show_settings_columns(chat_id, message_id):
 		for columns in range(1, 5)
 	])
 	_add_navigation(markup, "settings")
-	edit_message_text(title(get_text("button_settings_columns")), chat_id, message_id, reply_markup=markup)
+	edit_message_text(title(get_text("button_settings_columns")), chat_id, message_id, reply_markup=markup, opens=True)
 
 # How long a group's answer to "can the bot read loose text here" is trusted.
 # Becoming admin is not something the bot hears about, so it has to expire.
@@ -4524,18 +4671,23 @@ def host_unusable(host_id, why, key="host_unreachable"):
 		return get_text("host_not_in_use", host_alias(host_id) if host_registry.host(host_id) else get_text("host_unknown"), reason_text(why))
 	return get_text(key, host_alias(host_id), reason_text(why))
 
-def host_is_silent(host_id, why):
+def host_is_silent(host_id, why, back=PREVIOUS_SCREEN):
 	"""As dead_end, for a host that does not answer."""
-	return dead_end(host_unusable(host_id, why))
+	return dead_end(host_unusable(host_id, why), back=back)
 
 def silent_lines(entries):
-	"""The hosts that do not answer, a line each, for a screen that has nothing of theirs."""
-	return "\n".join(f"🖥️ <b>{host_alias(entry['id'])}</b> · {get_text('starting_host_silent')}" for entry in entries)
+	"""
+	The hosts that do not answer, as a list, for a screen that has nothing of
+	theirs. As loose lines, the first was taken for the host the message is of,
+	and its name went under what is said of it.
+	"""
+	return bullets([f"🖥️ <b>{host_alias(entry['id'])}</b> · {get_text('starting_host_silent')}" for entry in entries])
 
-def say_all_updated(host_id=None):
+def say_all_updated(host_id=None, back=None):
 	"""
 	What /updateall answers with nothing waiting, or only of a host. It reads
 	what the last check found, so it says when that was, and offers to look now.
+	`back` as in send_update_list.
 	"""
 	checked = store.last_update_check()
 	text = (host_label(host_id) if host_id else "") + get_text("already_updated_all" if checked else "updates_never_checked")
@@ -4546,15 +4698,19 @@ def say_all_updated(host_id=None):
 	if moment:
 		text += "\n" + footer(f"🕐 {get_text('info_last_check')}: {time_ago(moment, get_text('info_ago', human_duration(time.time() - moment)))}")
 	markup = InlineKeyboardMarkup(row_width=1).add(
-		InlineKeyboardButton(get_text("button_check_now"), callback_data="checkAll"),
-		InlineKeyboardButton(get_text("button_close"), callback_data="cerrar"))
-	return nothing_to_show(text, reply_markup=markup)
+		InlineKeyboardButton(get_text("button_check_now"), callback_data="checkAll"))
+	if back:
+		_add_navigation(markup, back)
+	else:
+		markup.add(InlineKeyboardButton(get_text("button_close"), callback_data="cerrar"))
+	return nothing_to_show(text, reply_markup=markup, back=back)
 
-def nothing_to_show(text, silent=None, reply_markup=None):
+def nothing_to_show(text, silent=None, reply_markup=None, back=None):
 	"""
 	Says a list came out empty, unless it is that nobody answered: with Docker
 	down it said that everything was up to date. `silent` are the hosts known
-	not to answer, asked here when nobody knows.
+	not to answer, asked here when nobody knows. `back` is where to go back to
+	from the only host not answering, when it is not the screen pressed.
 	"""
 	configured = host_registry.hosts()
 	answers = host_registry.status_snapshot() if silent is None else {}
@@ -4563,9 +4719,13 @@ def nothing_to_show(text, silent=None, reply_markup=None):
 	if silent and len(silent) == len(configured) == 1:
 		host_id = configured[0]["id"]
 		ok, reason = answers.get(host_id) or host_registry.host_status(host_id)
-		return host_is_silent(host_id, reason if not ok else host_registry.NoAnswer(host_registry.PROBE_TIMEOUT_SECONDS))
-	said = [] if silent and len(silent) == len(configured) else [text]
-	return send_message(message="\n\n".join(said + ([silent_lines(silent)] if silent else [])), reply_markup=reply_markup)
+		return host_is_silent(host_id, reason if not ok else host_registry.NoAnswer(host_registry.PROBE_TIMEOUT_SECONDS), back or PREVIOUS_SCREEN)
+	return send_message(message=nothing_text(text, silent), reply_markup=reply_markup)
+
+def nothing_text(text, silent):
+	"""What nothing_to_show says: that there is nothing, unless nobody answered, and which hosts did not."""
+	said = [] if silent and len(silent) == len(host_registry.hosts()) else [text]
+	return "\n\n".join(said + ([silent_lines(silent)] if silent else []))
 
 # How much of the log a message shows. The end of it: Docker says why last.
 LOG_SHOWN_MAX_CHARS = 2500
@@ -4630,36 +4790,31 @@ def clear_text_input_state(user_id):
 
 def apply_settings_text_value(field, raw):
 	"""
-	Validates and stores a typed setting.
-
-	Returns the confirmation to show, or None when the value was rejected and
-	the error has already been sent.
+	Validates and stores a typed setting: what to say of it, and whether it
+	was stored. Said on the screen it goes back to, refused or not: a refusal in
+	a message of its own had the whole screen sent again under it.
 	"""
 	if field == "check_update_every_hours":
 		try:
 			hours = as_interval_hours(raw)
 		except ValueError:
-			send_message(message=get_text("settings_invalid_interval"))
-			return None
+			return get_text("settings_invalid_interval"), False
 		store.set("bot.check_update_every_hours", hours)
 		# Asked from among the intervals, so answering it is choosing it.
 		check_by_interval()
-		return get_text("settings_updated")
+		return get_text("settings_updated"), True
 
 	if field == "check_update_time":
 		try:
 			cron = parse_update_time(raw)
 		except ValueError:
-			send_message(message=get_text("settings_invalid_update_time"))
-			return None
+			return get_text("settings_invalid_update_time"), False
 		times = update_check_times()
 		if cron in times:
-			send_message(message=get_text("settings_update_time_repeated", html.escape(describe_update_time(cron))))
-			return None
+			return get_text("settings_update_time_repeated", html.escape(describe_update_time(cron))), False
 		if not add_update_time(cron):
-			send_message(message=get_text("settings_update_times_full", MAX_UPDATE_TIMES))
-			return None
-		return get_text("settings_updated")
+			return get_text("settings_update_times_full", MAX_UPDATE_TIMES), False
+		return get_text("settings_updated"), True
 
 	if field == "host_add":
 		alias_name, url = parse_host_definition(raw)
@@ -4668,8 +4823,7 @@ def apply_settings_text_value(field, raw):
 		# about a host that would not add.
 		if not url:
 			debug(f"Rejected host definition [{raw}]: no URL in it")
-			send_message(message=get_text("settings_host_invalid"))
-			return None
+			return get_text("settings_host_invalid"), False
 		try:
 			entry = host_registry.add_host(alias_name, url)
 		except host_registry.HostRejected as e:
@@ -4677,26 +4831,22 @@ def apply_settings_text_value(field, raw):
 			debug(f"Rejected host {url}: {e.reason}")
 			key = ("settings_host_duplicate" if e.reason == "duplicate"
 				   else "settings_host_bad_scheme")
-			send_message(message=get_text(key, html.escape(url)))
-			return None
+			return get_text(key, html.escape(url)), False
 		except host_registry.HostUnavailable as e:
 			# Rejected at the point of adding, while the connection details are
 			# still in front of the person typing them.
 			debug(f"Could not add host {url}: {e.reason}")
-			send_message(message=get_text("settings_host_unreachable", html.escape(url), reason_text(e.reason)))
-			return None
-		return get_text("settings_host_added", html.escape(entry["alias"]))
+			return get_text("settings_host_unreachable", html.escape(url), reason_text(e.reason)), False
+		return get_text("settings_host_added", html.escape(entry["alias"])), True
 
 	if field.startswith("host_rename:"):
 		host_id = field.split(":", 1)[1]
 		new_alias = raw.strip()
 		if not new_alias:
-			send_message(message=get_text("settings_host_invalid"))
-			return None
+			return get_text("settings_host_invalid"), False
 		if not host_registry.rename_host(host_id, new_alias):
-			send_message(message=get_text("error_invalid_selection"))
-			return None
-		return get_text("settings_updated")
+			return get_text("error_invalid_selection"), False
+		return get_text("settings_updated"), True
 
 	if field == "notification_channel":
 		# Verify the bot can actually post there before saving it. Storing an
@@ -4709,13 +4859,12 @@ def apply_settings_text_value(field, raw):
 			bot.send_message(raw, get_text("settings_channel_test"))
 		except Exception as e:
 			debug(f"Rejected notification channel {raw}: {e}")
-			send_message(message=get_text("settings_channel_unreachable", html.escape(raw)))
-			return None
+			return get_text("settings_channel_unreachable", html.escape(raw)), False
 		store.set("bot.notification_channel", raw)
-		return get_text("settings_updated")
+		return get_text("settings_updated"), True
 
 	warning(f"Unknown setting field: {field}")
-	return None
+	return get_text("error_invalid_selection"), False
 
 # --- MENÚ PRINCIPAL (/start) ---------------------------------------------
 #
@@ -4858,11 +5007,14 @@ def _migration_notices():
 
 
 def state_counts(containers):
-	"""How many are running, stopped and, if any, paused, as (what, how many). Every one is in one of them."""
+	"""
+	How many are running, stopped and, if any, paused, as (what, how many, the
+	one of PICKER_ACTIONS that lists them). Every one is in one of them.
+	"""
 	running = sum(1 for c in containers if c.status in ("running", "restarting"))
 	paused = sum(1 for c in containers if c.status == "paused")
-	return ([(get_text("start_running"), running), (get_text("start_stopped"), len(containers) - running - paused)]
-			+ ([(f"🟠 {get_text('info_paused')}", paused)] if paused else []))
+	return ([(get_text("start_running"), running, "Stop"), (get_text("start_stopped"), len(containers) - running - paused, "Run")]
+			+ ([(f"🟠 {get_text('info_paused')}", paused, "Run")] if paused else []))
 
 def _start_summary():
 	"""
@@ -4894,16 +5046,17 @@ def _start_summary():
 	except Exception as e:
 		debug(f"Could not count containers for the start menu: {e}")
 		return None
-	# The ones stopped are the list /run offers.
-	opens = {get_text("start_stopped"): "startCommand|run"}
-	rows = [(get_text("start_containers"), len(containers))] + [
-		(buttons.link(what, opens[what]) if how_many and what in opens else what, how_many) for what, how_many in state_counts(containers)]
+	# Each opens what can be done with what it counts, as long as there is any
+	# it can be done with: the bot itself, running alone, cannot be stopped.
+	rows = [(get_text("start_containers"), len(containers), "startCommand|list")]
+	rows += [(what, how_many, f"startCommand|{action.lower()}" if _with_something_to_offer(action, sections) else None)
+				for what, how_many, action in state_counts(containers)]
 	if waiting:
-		rows.append((buttons.link(f"⬆️ {get_text('status_updates')}", "startCommand|updateall"), waiting))
+		rows.append((f"⬆️ {get_text('status_updates')}", waiting, "startCommand|updateall"))
 	if len(configured) > 1:
 		rows.append((get_text("start_servers"), len(configured) if len(sections) == len(configured)
-					else f"{len(sections)}/{len(configured)}"))
-	return table(rows)
+					else f"{len(sections)}/{len(configured)}", "startHosts"))
+	return table([(buttons.link(what, does) if how_many and does else what, how_many) for what, how_many, does in rows])
 
 def _start_button(command):
 	return InlineKeyboardButton(get_text(f"start_cmd_{command}"), callback_data=f"startCommand|{command}")
@@ -4929,9 +5082,16 @@ def send_start_menu():
 
 def render_start_menu(chat_id, message_id, category=None):
 	"""Paints the menu again on its message, with the category a command was opened from unfolded."""
-	leave_command_menu(chat_id, message_id)
 	text, markup = build_start_menu(category) if category in START_CATEGORY_COMMANDS else build_start_menu()
-	edit_message_text(text, chat_id, message_id, reply_markup=markup)
+	if superseded(chat_id, message_id):
+		return
+	leave_command_menu(chat_id, message_id)
+	edit_message_text(text, chat_id, message_id, reply_markup=markup, opens=True)
+
+
+def render_start_hosts(chat_id, message_id):
+	"""The hosts of /settings, on the menu's message, and back to it."""
+	render_hosts(chat_id, message_id, origin=START_ORIGIN_HOSTS)
 
 
 # --- THE WAY BACK TO /start -----------------------------------------------
@@ -4944,6 +5104,9 @@ def render_start_menu(chat_id, message_id, category=None):
 # menu is one place, however it was reached.
 
 START_ORIGIN_ROOT = "root"
+# The hosts of /settings, opened from how many there are in the menu: they go
+# back to it, and not to the settings nobody came through.
+START_ORIGIN_HOSTS = "hosts"
 
 def _start_origin_key(chat_id, message_id):
 	return f"start_origin_{chat_id}_{message_id}"
@@ -4961,7 +5124,7 @@ def set_start_origin(chat_id, message_id, origin):
 def start_origin(chat_id, message_id):
 	"""The /start screen a message was opened from, or None when it was not."""
 	origin = read_cache_item(_start_origin_key(chat_id, message_id))
-	if origin == START_ORIGIN_ROOT or origin in START_CATEGORY_COMMANDS:
+	if origin in (START_ORIGIN_ROOT, START_ORIGIN_HOSTS) or origin in START_CATEGORY_COMMANDS:
 		return origin
 	return None
 
@@ -4969,7 +5132,7 @@ def clear_start_origin(chat_id, message_id):
 	delete_cache_item(_start_origin_key(chat_id, message_id))
 
 def start_back_callback(origin):
-	return "startMenu" if origin == START_ORIGIN_ROOT else f"startCategory|{origin}"
+	return "startMenu" if origin in (START_ORIGIN_ROOT, START_ORIGIN_HOSTS) else f"startCategory|{origin}"
 
 def _closes(markup):
 	"""The button that closes a keyboard's message, or None when it has none."""
@@ -4989,11 +5152,17 @@ def add_start_back(markup, origin):
 	to the host's, and that one is the first of its command, which is where
 	this goes. Beside the button that closes, in the last row, as every other
 	Back. A keyboard that closes nothing is a question or a result, not a menu.
+	And /start itself, painted again by the Back of a question asked over it,
+	has nowhere to go back to.
 	"""
 	close = _closes(markup)
-	if close is None or not origin:
+	if close is None or not origin or any(str(button.callback_data).startswith("startCommand|") for row in markup.keyboard for button in row):
 		return markup
 	back_label = get_text("button_back")
+	if origin == START_ORIGIN_HOSTS:
+		markup = InlineKeyboardMarkup(row_width=markup.row_width, keyboard=[
+			[InlineKeyboardButton(back_label, callback_data=start_back_callback(origin)) if button.callback_data == "settings" else button for button in row]
+			for row in markup.keyboard])
 	if any(button.text == back_label for row in markup.keyboard for button in row):
 		return markup
 	rows = [[button for button in row if button is not close] for row in markup.keyboard]
@@ -5038,6 +5207,8 @@ def _claim_start_menu(chat_id, reply_markup, text=""):
 	slot = getattr(_reply_context, "start_menu", None)
 	if not slot or str(slot["chat"]) != str(chat_id) or _closes(reply_markup) is None:
 		return None
+	if slot["message"] and moved_on(chat_id, slot["message"]):
+		slot["message"] = None
 	# With the menu already gone, only another menu takes its way back. What
 	# an action answers —what a prune freed— closes and nothing else, and a
 	# Back on it would paint the menu over the record of what was done. The
@@ -5046,6 +5217,8 @@ def _claim_start_menu(chat_id, reply_markup, text=""):
 			and sum(len(row) for row in buttons.plain_markup(text, reply_markup).keyboard) < 2):
 		return None
 	_reply_context.start_menu = None
+	if slot["message"]:
+		_paints_its_own(chat_id, slot["message"])
 	return slot
 
 def _give_up_start_menu_message(reply_markup):
@@ -5059,8 +5232,9 @@ def _give_up_start_menu_message(reply_markup):
 		drop_vacant_message()
 	slot = getattr(_reply_context, "start_menu", None)
 	if slot and slot["message"] and _closes(reply_markup) is not None:
-		clear_start_origin(slot["chat"], slot["message"])
-		delete_message(slot["message"], slot["chat"])
+		if not moved_on(slot["chat"], slot["message"]):
+			clear_start_origin(slot["chat"], slot["message"])
+			delete_message(slot["message"], slot["chat"])
 		slot["message"] = None
 
 def leave_command_menu(chat_id, message_id):
@@ -5224,7 +5398,9 @@ def _host_did_not_answer(call, spec, host_id, why):
 
 def _container_is_gone(call, spec, chat_id, message_id, shown_name, host_id):
 	"""
-	Says a button's container no longer exists.
+	Says a button's container no longer exists or, without its name, that the
+	button is no longer good: which one it was is not known, and it was said
+	not to exist, by five characters of its id, with it running.
 
 	A message that stays after its presses —a list of updates, an /info—
 	stays here too, and the answer goes on the button: the list still holds
@@ -5232,7 +5408,7 @@ def _container_is_gone(call, spec, chat_id, message_id, shown_name, host_id):
 	confirmed. Deleting it took them all away, and left the press without
 	an answer. Any other message goes, as it always did.
 	"""
-	text = f'{host_label(host_id)}{get_text("container_does_not_exist", shown_name)}'
+	text = f'{host_label(host_id)}{get_text("container_does_not_exist", shown_name)}' if shown_name else get_text("error_invalid_selection")
 	if spec.keeps_message and not spec.answer_immediately:
 		answer_callback_quietly(call.id, text=_fit_alert(alert_text(text)), show_alert=True)
 		return
@@ -5276,6 +5452,7 @@ def button_controller(call):
 
 		spec, args = callback_registry.parse(call.data)
 		note_pressed_message(call.message, call.data)
+		note_press(chatId, messageId, call.data)
 		# The one that needs to know what was being asked, to go back to it.
 		if spec.name != "cancelTextInput":
 			drop_typed_questions(userId, messageId, chatId)
@@ -5310,8 +5487,13 @@ def button_controller(call):
 				# a week after they were written: the list still says them.
 				ctx.containerName = listed_update_name(chatId, messageId, ctx.containerId)
 			if not ctx.containerName and spec.finds_container:
-				ctx.containerName, silent = name_by_reference(
-					ctx.containerId, call.message.edit_date or call.message.date)
+				drawn_at = call.message.edit_date or call.message.date
+				if not drawn_at and spec.name == "open":
+					# One too old for Telegram to say anything of it. Opening
+					# does no harm: another with the same five characters
+					# would say which one it is.
+					drawn_at = time.time()
+				ctx.containerName, silent = name_by_reference(ctx.containerId, drawn_at)
 				if silent is not None:
 					# The host did not answer, which says nothing about the
 					# container: said so, and the message kept to try again.
@@ -5320,7 +5502,16 @@ def button_controller(call):
 					_host_did_not_answer(call, spec, ctx.hostId, silent)
 					return
 				if not ctx.containerName:
-					_container_is_gone(call, spec, chatId, messageId, ref_id(ctx.containerId), ctx.hostId)
+					# Recreated since: a notice says itself which one it was. The
+					# ones of every start and stop keep nothing else of theirs,
+					# or a job run each minute left a file for each. Not a
+					# screen, that closes: some name the service, which can be
+					# the name of another container. See link_text.
+					pressed = getattr(_reply_context, "pressed", None) or {}
+					if not any(data == "cerrar" for row in pressed.get("rows") or [] for _text, data, *_ in row):
+						ctx.containerName = buttons.link_text(pressed.get("text"), call.data)
+				if not ctx.containerName:
+					_container_is_gone(call, spec, chatId, messageId, None, ctx.hostId)
 					debug(f"Container {ctx.containerId} not found in cache or Docker")
 					return
 
@@ -5361,7 +5552,8 @@ def button_controller(call):
 			resolved_host, resolved_name = resolve_project_hash(ctx.containerName)
 			if not resolved_name:
 				allow_again(call)
-				dead_end(get_text("error_project_not_found", ctx.containerName))
+				# Not its hash, which is all that is known of it by now.
+				dead_end(get_text("error_invalid_selection"))
 				debug(f"Unknown project hash: {ctx.containerName}")
 				return
 			ctx.hostId = resolved_host
@@ -5484,8 +5676,12 @@ def handle_text(message):
 			return
 		# The host the question was asked about, not whichever one the bot
 		# happens to run on.
-		_is_available, result_message = check_specific_port(port_number, pending_port_check.get("host"))
-		dead_end(result_message, back=ports)
+		_is_available, result_message, taken_by = check_specific_port(port_number, pending_port_check.get("host"))
+		sent = dead_end(result_message, back=ports)
+		if sent:
+			# Where the name of the one that has it comes back to.
+			note_trail(sent, [["ports", ports.split("|")[1]]])
+			save_container_refs(sent.chat.id, sent.message_id, taken_by)
 	elif pending_input:
 		raw_value = message.text.strip()
 		field = pending_input.get("field")
@@ -5498,8 +5694,8 @@ def handle_text(message):
 		elif field.startswith("host_url:"):
 			receive_host_url(userId, field.split(":", 1)[1], raw_value)
 		else:
-			confirmation = apply_settings_text_value(field, raw_value)
-			send_settings_menu(prefix=confirmation, screen=pending_input.get("back_to") or "main")
+			said, _stored = apply_settings_text_value(field, raw_value)
+			send_settings_menu(prefix=said, screen=pending_input.get("back_to") or "main")
 	else:
 		schedules.handle_text(userId, message)
 
@@ -5551,7 +5747,7 @@ def _execute_container_action(action, containerId, containerName, from_schedule=
 		# Refusing to touch the bot itself is an answer, not a failure.
 		replace_message(x if waiting else None, f"{label}{result}", failed=result != get_text("error_can_not_do_that"))
 	elif x and from_schedule:
-		# Run now shows the task again, on this same message.
+		# Each run leaves a message of its own, with its time, also Run now's.
 		leave_message(x.message_id, x.chat.id)
 	elif x:
 		action_lines.expire(owner.host_id, containerName, x,
@@ -5612,9 +5808,14 @@ def with_failures(text):
 	return text.replace("✅", "⚠️", 1)
 
 
-def project_result(key, project_name, failed, total, *args):
-	"""How an action on a whole project went. `failed` are the services it did not work for, which it used to keep quiet about."""
-	project = html.escape(str(project_name))
+def project_result(key, project_name, failed, total, *args, host_id=None):
+	"""
+	How an action on a whole project went. `failed` are the services it did not
+	work for, which it used to keep quiet about. With `host_id`, for a project
+	that is still there, its name opens what is known of it.
+	"""
+	project = (buttons.link(project_name, f"openProject|{register_project_hash(project_name, host_id)}") if host_id
+				else html.escape(str(project_name)))
 	if failed and len(failed) >= total:
 		return get_text("project_all_failed", project)
 	text = get_text(key, project, *args)
@@ -5672,7 +5873,7 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 		def tell(container, went_well):
 			restart = restarts.pop(container.id, None)
 			if restart:
-				tell_restart(restart, host_id, container.name, container.labels, went_well)
+				tell_restart(restart, container_ref(host_id, container), container.name, container.labels, went_well)
 
 		# Stop containers in reverse order
 		for container in reversed(sorted_containers):
@@ -5703,7 +5904,7 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 				if show_extended:
 					send_failure(with_log(f'{host_label(host_id)}{get_text("error_starting_service", html.escape(str(service_name)))}'))
 				tell(container, went_well=False)
-		_finish_progress(progress, f'{host_label(host_id)}{project_result("project_restarted_success", project_name, failed, len(sorted_containers))}')
+		_finish_progress(progress, f'{host_label(host_id)}{project_result("project_restarted_success", project_name, failed, len(sorted_containers), host_id=host_id)}')
 		_tell_bot_skipped(host_id, own)
 
 	elif action == 'run':
@@ -5716,7 +5917,7 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 			try:
 				if container.status == "paused":
 					container.unpause()
-					tell_in_place(host_id, container.name, container.labels, "resumed_container")
+					tell_in_place(container_ref(host_id, container), container.name, container.labels, "resumed_container")
 				else:
 					container.start()
 			except Exception as e:
@@ -5725,7 +5926,7 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 				worked.discard(container.name)
 				if show_extended:
 					send_failure(with_log(f'{host_label(host_id)}{get_text("error_starting_service", html.escape(str(service_name)))}'))
-		_finish_progress(progress, f'{host_label(host_id)}{project_result("project_started_success", project_name, failed, len(sorted_containers))}')
+		_finish_progress(progress, f'{host_label(host_id)}{project_result("project_started_success", project_name, failed, len(sorted_containers), host_id=host_id)}')
 
 	elif action == 'stop':
 		progress = _start_progress(f'{label}{get_text("stopping_project", html.escape(str(project_name)))}')
@@ -5744,7 +5945,7 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 				worked.discard(container.name)
 				if show_extended:
 					send_failure(with_log(f'{host_label(host_id)}{get_text("error_stopping_service", html.escape(str(service_name)))}'))
-		_finish_progress(progress, f'{host_label(host_id)}{project_result("project_stopped_success", project_name, failed, len(sorted_containers))}')
+		_finish_progress(progress, f'{host_label(host_id)}{project_result("project_stopped_success", project_name, failed, len(sorted_containers), host_id=host_id)}')
 		_tell_bot_skipped(host_id, own)
 	return sorted(worked)
 
@@ -5925,7 +6126,8 @@ def restart_dependents_after_update(project_name, updated_service_name, new_pare
 	# `unless-stopped` does not bring back a container stopped on purpose.
 	# The docker-socket-proxy it depends on is exactly this case. It needs no
 	# restart either way: it reconnects to the proxy on its own.
-	dependents = [c for c in dependents if not is_own_container(owner.host_id, c.id, c.name)]
+	dependents = [c for c in dependents if not is_own_container(owner.host_id, c.id, c.name)
+					and not might_be_the_bot(owner.host_id, container_image(c))]
 
 	if not dependents:
 		debug(f"No dependents found for service {updated_service_name}, nothing to restart")
@@ -6617,16 +6819,17 @@ def _batch_progress_text(targets, outcomes):
 
 def _opens_info(ref):
 	"""
-	What tapping a container's name sends in the answer to whoever asked for
-	something: its /info, to see how it was left. None in what nobody asked
-	for, which can go to a channel, where no button works.
+	What tapping a container's name sends in what is said of its update,
+	asked for or automatic: its /info, to see how it was left. In a channel,
+	where no button works, send_message_to_notification_channel leaves the name.
 	"""
-	return f"open|{ref}" if ref and reply_target() else None
+	return f"open|{ref}" if ref else None
 
 def _remember_named(sent, named):
 	"""The names behind those of a message, for when one is tapped after its container was recreated again."""
-	if sent and reply_target():
-		save_container_refs(sent.chat.id, sent.message_id, [(ref, name) for ref, name in named if ref])
+	known = [(ref, name) for ref, name in named if ref]
+	if sent and known and str(sent.chat.id) != notification_channel():
+		save_container_refs(sent.chat.id, sent.message_id, known)
 
 
 def update_result_text(host_id, name, old=None, new=None, ok=True, up_to_date=False, ref=None):
@@ -6835,7 +7038,7 @@ def logs(containerId, containerName, back=None):
 	"""
 	Sends the end of a container's log, and follows it for a while, as
 	`tail -f` does. `back` is where its Back goes, when it was not picked from
-	the list of containers.
+	the list of containers: "" for nowhere, as from a notice, which is above.
 	"""
 	debug(f"Running command: logs for container {containerName}")
 	body = read_logs(containerId, containerName)
@@ -6845,7 +7048,7 @@ def logs(containerId, containerName, back=None):
 	following, read_at = LOGS_FOLLOW_FOR > 0, datetime.now()
 	sent = send_message(message=logs_message(body, following, read_at), reply_markup=logs_markup(containerId, following, back))
 	if sent:
-		if back:
+		if back is not None:
 			write_cache_item(_logs_back_key(sent.chat.id, sent.message_id), back)
 		else:
 			delete_cache_item(_logs_back_key(sent.chat.id, sent.message_id))
@@ -6882,6 +7085,9 @@ def logs_markup(containerId, following, back=None):
 		toggle = InlineKeyboardButton(get_text("button_logs_resume"), callback_data=f"logsFollow|{containerId}")
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(toggle)
+	if back == "":
+		markup.add(InlineKeyboardButton(get_text("button_close"), callback_data="cerrar"))
+		return markup
 	return _add_navigation(markup, back if isinstance(back, str) else picker_again("Logs", containerId))
 
 
@@ -6931,16 +7137,24 @@ class LogFollowers:
 		else:
 			self.rest(containerId, containerName, chat_id, message_id)
 
-	def rest(self, containerId, containerName, chat_id, message_id, body=None, read_at=None):
-		"""Paints a message at rest: the log as last read, when, and Resume."""
+	def rest(self, containerId, containerName, chat_id, message_id, body=None, read_at=None, current=None):
+		"""
+		Paints a message at rest: the log as last read, when, and Resume. Not
+		when it shows something else by the time the log has been read:
+		`current` is what follow keeps of it.
+		"""
 		if body is None:
 			body, read_at = read_logs(containerId, containerName), datetime.now()
+		gone = (lambda: current["quiet"]) if current else None
+		if moved_on(chat_id, message_id) or gone and gone():
+			return
 		if body is None:
+			# With its buttons, to try again or go back to the list.
 			edit_message_text_sync(failure_text("error_showing_logs_container", containerName), chat_id, message_id,
-									reply_markup=create_simple_keyboard("button_close"))
+									reply_markup=_logs_markup_of(chat_id, message_id, containerId, following=False), gone=gone)
 			return
 		edit_message_text_sync(logs_message(body, False, read_at), chat_id, message_id,
-								reply_markup=_logs_markup_of(chat_id, message_id, containerId, following=False))
+								reply_markup=_logs_markup_of(chat_id, message_id, containerId, following=False), gone=gone)
 
 	def drop(self, chat_id, message_id):
 		"""Stops following a message that now shows something else, leaving it as it is."""
@@ -6966,11 +7180,14 @@ class LogFollowers:
 				# Resumed: the footer and the button change at once.
 				body, read_at = read_logs(containerId, containerName), datetime.now()
 				if body is None:
-					self.rest(containerId, containerName, chat_id, message_id)
+					self.rest(containerId, containerName, chat_id, message_id, current=current)
+					return
+				if current["quiet"]:
 					return
 				painted = logs_message(body, True, read_at)
 				if not edit_message_text_sync(painted, chat_id, message_id,
-												reply_markup=_logs_markup_of(chat_id, message_id, containerId, following=True)):
+												reply_markup=_logs_markup_of(chat_id, message_id, containerId, following=True),
+												gone=lambda: current["quiet"]):
 					return
 			unreadable = False
 			while not current["stop"].wait(LOGS_FOLLOW_EVERY) and time.monotonic() < deadline:
@@ -6986,17 +7203,18 @@ class LogFollowers:
 				if current["stop"].is_set():
 					break
 				if not edit_message_text_sync(text, chat_id, message_id,
-												reply_markup=_logs_markup_of(chat_id, message_id, containerId, following=True)):
+												reply_markup=_logs_markup_of(chat_id, message_id, containerId, following=True),
+												gone=lambda: current["quiet"]):
 					# Closed, or no longer editable: nothing left to follow.
 					return
 				painted = text
 			if current["quiet"]:
 				return
 			if unreadable:
-				self.rest(containerId, containerName, chat_id, message_id, body, read_at)
+				self.rest(containerId, containerName, chat_id, message_id, body, read_at, current)
 			else:
 				# Read once more: at rest it says when, and that should be now.
-				self.rest(containerId, containerName, chat_id, message_id)
+				self.rest(containerId, containerName, chat_id, message_id, current=current)
 		except Exception as e:
 			error(f"Error following the logs of {containerName}: [{e}]")
 		finally:
@@ -7544,8 +7762,8 @@ def info(containerId, containerName, trail=()):
 
 # --- THE WAY BACK FROM A NAME ---------------------------------------------
 #
-# A container named in /list, in /ports, in a project's information or in
-# another's /info opens its own when it is tapped, over that screen, and its
+# A container named in /list, in /ports, in /schedule, in a project's
+# information or in another's /info opens its own when it is tapped, over that screen, and its
 # Back returns there. As one leads to another, what a message keeps is the whole
 # way: the screens it went through, the one it shows last, each as [kind, what
 # it takes]. Going back asks for them again instead of painting what they said:
@@ -7559,7 +7777,10 @@ def _trail_key(chat_id, message_id):
 	return f"trail_{chat_id}_{message_id}"
 
 def note_trail(sent, trail):
-	write_cache_item(_trail_key(sent.chat.id, sent.message_id), list(trail)[-TRAIL_MAX:])
+	set_trail(sent.chat.id, sent.message_id, trail)
+
+def set_trail(chat_id, message_id, trail):
+	write_cache_item(_trail_key(chat_id, message_id), list(trail)[-TRAIL_MAX:])
 
 def screen_trail(chat_id, message_id):
 	return read_cache_item(_trail_key(chat_id, message_id)) or []
@@ -7581,8 +7802,10 @@ def leave_for_name(chat_id, message_id):
 	to say what was done.
 	"""
 	pressed = _pressed_message(chat_id, message_id)
-	closes = pressed is None or any(data == "cerrar" for row in pressed["rows"] for _text, data, *_ in row)
+	closes = pressed is not None and any(data == "cerrar" for row in pressed["rows"] for _text, data, *_ in row)
 	if companions(chat_id, message_id) or not closes:
+		return [["apart"]]
+	if moved_on(chat_id, message_id):
 		return [["apart"]]
 	leave_screen(chat_id, message_id)
 	return screen_trail(chat_id, message_id)
@@ -7613,6 +7836,13 @@ def go_back(chat_id, message_id):
 		show_container_ports(*args)
 	elif kind == "project":
 		send_project_info(*args, trail)
+	elif kind == "picked":
+		# From what was said of one picked from a list, to that list.
+		send_picker(args[0], host_id=ref_host(args[1]), acted=[args[1]])
+	elif kind in ("schedules", "schedule"):
+		# Imported here and not at the top: schedules builds on this module.
+		import schedules
+		schedules.show_again(*args)
 	else:
 		ref, name = args
 		current_id, silent = locate_container_on_host(ref_host(ref), name)
@@ -7648,7 +7878,8 @@ def act_from_message(chat_id, message_id, action, containerId, containerName):
 	# Reading it takes a second or two: looked at again.
 	if gathered is not None and noted_info(chat_id, message_id, containerId, containerName):
 		note_info(chat_id, message_id, containerId, containerName, gathered)
-		edit_message_text(result, chat_id, message_id, reply_markup=markup)
+		edit_message_text(result, chat_id, message_id, reply_markup=markup,
+						gone=lambda: not noted_info(chat_id, message_id, containerId, containerName))
 
 def _info_key(chat_id, message_id):
 	return f"info_{chat_id}_{message_id}"
@@ -7816,7 +8047,8 @@ def repaint_info(call_id, chat_id, message_id, ref, alert=None, found=None):
 					update_versions=store.update_versions(host_id, container.name),
 					last_check_at=last_check_moment(host_id, container.name))
 	note_info(chat_id, message_id, ref, container.name, gathered)
-	edit_message_text(render_container_info(gathered), chat_id, message_id, reply_markup=markup)
+	edit_message_text(render_container_info(gathered), chat_id, message_id, reply_markup=markup,
+					gone=lambda: not noted_info(chat_id, message_id, ref, container.name))
 	answer_callback_quietly(call_id, text=_fit_alert(alert), show_alert=bool(alert))
 
 ALERT_MAX_LENGTH = 200
@@ -8332,10 +8564,11 @@ def build_registry_url(image_tag):
 		# GitHub Container Registry (ghcr.io)
 		elif len(parts) >= 2 and parts[0] == 'ghcr.io':
 			# ghcr.io/owner/repo -> https://github.com/owner/repo/pkgs/container/repo
+			# The image can have a path of its own under the repository, and
+			# it is all part of the name of the package.
 			owner = parts[1]
-			repo_with_tag = parts[2] if len(parts) > 2 else parts[1]
-			repo = repo_with_tag.split(':')[0]
-			return (f"https://github.com/{owner}/{repo}/pkgs/container/{repo}", "GitHub")
+			package = '/'.join(parts[2:] or parts[1:]).split(':')[0]
+			return (f"https://github.com/{owner}/{package.split('/')[0]}/pkgs/container/{package.replace('/', '%2F')}", "GitHub")
 
 		# Google Container Registry (gcr.io)
 		elif len(parts) >= 2 and parts[0] in ['gcr.io', 'us.gcr.io', 'eu.gcr.io', 'asia.gcr.io']:
@@ -8528,7 +8761,7 @@ def picker_page_key(chat_id, message_id):
 # would also fit under a message, for where they cannot be in the text.
 FOLDED_MAX = UPDATE_KEYBOARD_PAGE_SIZE
 
-def picker_screen(containers, action_type, marked_names=None, host_id=None, back_to_hosts=False, page=0, acted=(), project=None):
+def picker_screen(containers, action_type, marked_names=None, host_id=None, back_to_hosts=False, page=None, acted=(), project=None):
 	"""
 	The list of a command's containers: its text, its keyboard, and the
 	containers in it. Each Compose project is a part of the text that unfolds,
@@ -8546,6 +8779,8 @@ def picker_screen(containers, action_type, marked_names=None, host_id=None, back
 			multi-action session; see acted_on
 		back_to_hosts: Whether the list was reached by choosing a host, and
 			so offers going back to that choice
+		page: The page shown. Left out, the first, or the one of what was
+			acted on
 		acted: The containers acted on, by name or by reference, whose
 			projects are unfolded
 		project: One to unfold too
@@ -8585,7 +8820,11 @@ def picker_screen(containers, action_type, marked_names=None, host_id=None, back
 					for name, inside in offered.items()] + shown
 
 	markup = InlineKeyboardMarkup(row_width=button_columns())
-	page, pages = update_keyboard_page(shown, page)
+	if acted and page is None:
+		# Back from one of its containers: the page it is on.
+		refs = [container_ref(host_id, container) for container in alone if container.name in acted or container_ref(host_id, container) in acted]
+		page = next((place for place, button in enumerate(shown) if button.callback_data.split("|", 1)[1] in refs), 0) // UPDATE_KEYBOARD_PAGE_SIZE
+	page, pages = update_keyboard_page(shown, page or 0)
 	start = page * UPDATE_KEYBOARD_PAGE_SIZE
 	markup.add(*shown[start:start + UPDATE_KEYBOARD_PAGE_SIZE])
 	if pages > 1:
@@ -8611,7 +8850,7 @@ def _add_check_all(markup):
 	see whole_project_button.
 	"""
 	if store.get("bot.check_updates"):
-		markup.row(InlineKeyboardButton(get_text("button_check_all"), callback_data="checkAll"))
+		markup.row(InlineKeyboardButton(get_text("button_check_all"), callback_data="pickAll|CheckUpdate"))
 
 def _picker_button(action_type, host_id, container, marked_names=None):
 	"""A container in the list of a command, or in a project of it: its state, or a check once it is done, and what tapping it does."""
@@ -8918,7 +9157,7 @@ def prune_hosts_keyboard():
 
 def render_prune_hosts(chat_id, message_id):
 	"""Back from one host's object types to the choice of host."""
-	edit_message_text(host_question("prune"), chat_id, message_id, reply_markup=prune_hosts_keyboard())
+	edit_message_text(host_question("prune"), chat_id, message_id, reply_markup=prune_hosts_keyboard(), opens=True)
 
 
 def prune_types_keyboard(host_id):
@@ -8952,7 +9191,7 @@ def send_prune_types(host_id):
 
 def render_prune_types(chat_id, message_id, host_id):
 	edit_message_text(prune_prompt(host_id), chat_id, message_id,
-					reply_markup=prune_types_keyboard(host_id))
+					reply_markup=prune_types_keyboard(host_id), opens=True)
 
 
 def send_picker(action_type, host_id=None, acted=(), project=None):
@@ -9036,14 +9275,16 @@ def render_host_picker(chat_id, message_id, action_type):
 	if action_type not in PICKER_ACTIONS:
 		warning(f"Unknown picker action: {action_type}")
 		return
-	clear_multi_action(chat_id, message_id)
 	sections = _with_something_to_offer(action_type, hosts_with_containers())
+	if superseded(chat_id, message_id):
+		return
+	clear_multi_action(chat_id, message_id)
 	if not sections:
 		edit_message_text(get_text(PICKER_ACTIONS[action_type]["empty_key"]), chat_id, message_id,
-						reply_markup=start_dead_end_markup(chat_id, message_id))
+						reply_markup=start_dead_end_markup(chat_id, message_id), opens=True)
 		return
 	edit_message_text(host_question(action_type), chat_id, message_id,
-					reply_markup=_host_picker_markup(action_type, sections))
+					reply_markup=_host_picker_markup(action_type, sections), opens=True)
 
 
 def _send_picker_for_host(entry, containers, action_type, name_host=False, back_to_hosts=False, acted=(), project=None):
@@ -9054,6 +9295,16 @@ def _send_picker_for_host(entry, containers, action_type, name_host=False, back_
 	prompt = _with_not_found(text)
 	if name_host:
 		prompt = f'{host_label(entry["id"])}{prompt}'
+
+	# With so many that each project has a screen of its own, back to the one
+	# the container, or the project, was picked on.
+	project = project or next((name for container in containers if (container.name in acted or container_ref(entry["id"], container) in acted)
+								and (name := (container.labels or {}).get("com.docker.compose.project"))), None)
+	apart = project and f"enter{action_type}Project|{register_project_hash(project, entry['id'])}"
+	menu = (project_menu(action_type, project, host_id=entry["id"])
+			if apart and any(button.callback_data == apart for row in markup.keyboard for button in row) else None)
+	if menu:
+		markup, prompt, listed = menu
 
 	sent = send_message(message=prompt, reply_markup=markup)
 	if sent:
@@ -9102,6 +9353,8 @@ def render_picker_for_host(chat_id, message_id, action_type, host_id):
 		host_is_silent(host_id, e)
 		return
 
+	if superseded(chat_id, message_id):
+		return
 	text, markup, listed = picker_screen(containers, action_type, host_id=host_id, back_to_hosts=True)
 	# From its first page: the one kept was of another host's list, which this
 	# one jumped to as soon as something was done in it.
@@ -9116,23 +9369,20 @@ def render_picker_for_host(chat_id, message_id, action_type, host_id):
 	# after a press rebuilds from that machine and not from the local one.
 	if spec.get("multi_action") and store.get("bot.multi_selection"):
 		save_multi_action(chat_id, message_id, spec["multi_action"], host_id=host_id)
-	edit_message_text(f"{host_label(host_id)}{text}", chat_id, message_id, reply_markup=markup)
+	edit_message_text(f"{host_label(host_id)}{text}", chat_id, message_id, reply_markup=markup, opens=True)
 
 
-def build_project_level2_menu(action_type, project_name, chatId, messageId, marked_names=None, host_id=None):
+def project_menu(action_type, project_name, marked_names=None, host_id=None):
 	"""
-	Builds the Level 2 menu for a Compose project and refreshes the container
-	name cache attached to the message.
+	The Level 2 menu for a Compose project.
 
 	Args:
 		action_type: Type of action ('restart', 'run', 'stop', 'delete', 'exec', 'logs', 'logfile', 'checkupdate', 'info', 'changetag', 'compose')
 		project_name: Name of the project
-		chatId: Chat ID for saving cache
-		messageId: Message ID for saving cache
 		marked_names: Optional set of container names already acted upon
 
 	Returns:
-		tuple: (markup, text) or None if the project does not exist
+		tuple: (markup, text, containers) or None if the project does not exist
 	"""
 	host_id = host_id or host_registry.local_host_id()
 	project_info = project_on(host_id, project_name)
@@ -9161,11 +9411,21 @@ def build_project_level2_menu(action_type, project_name, chatId, messageId, mark
 		host_id=host_id
 	)
 
-	# Save container cache
-	save_container_cache(chatId, messageId, project_info.containers, host_id)
-
 	# What for, as in the list it comes from: a screen of containers does not say.
-	return markup, f'{host_label(host_id)}{command_title(action_type.lower())}\n{get_text(message_key, html.escape(str(project_name)))}'
+	return (markup, f'{host_label(host_id)}{command_title(action_type.lower())}\n{get_text(message_key, html.escape(str(project_name)))}',
+			project_info.containers)
+
+def build_project_level2_menu(action_type, project_name, chatId, messageId, marked_names=None, host_id=None):
+	"""
+	project_menu for a message already in the chat, whose record of what its
+	buttons name is refreshed. As (markup, text), or None without the project.
+	"""
+	menu = project_menu(action_type, project_name, marked_names, host_id)
+	if not menu:
+		return None
+	markup, text, containers = menu
+	save_container_cache(chatId, messageId, containers, host_id)
+	return markup, text
 
 def handle_enter_project_level2(action_type, project_name, chatId, messageId, marked_names=None, host_id=None):
 	"""
@@ -9181,15 +9441,18 @@ def handle_enter_project_level2(action_type, project_name, chatId, messageId, ma
 	Returns:
 		None (sends message directly)
 	"""
-	menu = build_project_level2_menu(action_type, project_name, chatId, messageId, marked_names, host_id)
+	menu = project_menu(action_type, project_name, marked_names, host_id)
+	if superseded(chatId, messageId):
+		return
 
 	if not menu:
 		leave_message(messageId, chatId)
 		dead_end(f'{host_label(host_id or host_registry.local_host_id())}{get_text("error_project_not_found", html.escape(str(project_name)))}')
 		return
 
-	markup, text = menu
-	edit_message_text(text, chatId, messageId, reply_markup=markup)
+	markup, text, containers = menu
+	save_container_cache(chatId, messageId, containers, host_id)
+	edit_message_text(text, chatId, messageId, reply_markup=markup, opens=True)
 
 def enter_project_multi_aware(action_type, project_name, chatId, messageId, host_id=None):
 	"""
@@ -9222,14 +9485,14 @@ def back_to_level1_multi_aware(action_type, chatId, messageId, host_id=None):
 def render_level1(action_type, chatId, messageId, host_id, marked_names=None):
 	"""Back from a project to the list it is in. Pressed with the host down, it did nothing at all."""
 	try:
-		result = build_back_to_level1_keyboard(action_type, chatId, messageId, marked_names=marked_names, host_id=host_id)
+		result = build_back_to_level1_keyboard(action_type, chatId, messageId, marked_names=marked_names, host_id=host_id, coming_back=True)
 	except host_registry.HostUnavailable as e:
 		leave_message(messageId, chatId)
 		host_is_silent(host_id, e.reason)
 		return
 	if result:
 		text, markup = result
-		edit_message_text(f"{host_label(host_id)}{text}", chatId, messageId, reply_markup=markup)
+		edit_message_text(f"{host_label(host_id)}{text}", chatId, messageId, reply_markup=markup, opens=True)
 
 def close_multi_action_menu(chatId, messageId):
 	"""
@@ -9293,7 +9556,12 @@ def refresh_multi_action_menu(chatId, messageId, container_names=None, succeeded
 											marked_names=done, host_id=host_id)
 			if menu and count_actionable_buttons(menu[0]):
 				markup, text = menu
-				edit_message_text(text, chatId, messageId, reply_markup=markup)
+				edit_message_text(text, chatId, messageId, reply_markup=markup,
+								gone=lambda: _list_left(chatId, messageId, action, host_id, 2, session["project"]))
+				return
+			# Reading it again takes a moment, and what it says is then done to
+			# the message: not when it shows something else by now.
+			if _list_left(chatId, messageId, action, host_id, 2, session["project"]):
 				return
 			# Nothing left here (or the project is gone): go back to the top level
 			save_multi_action(chatId, messageId, action, 1, None, done, host_id)
@@ -9306,13 +9574,20 @@ def refresh_multi_action_menu(chatId, messageId, container_names=None, succeeded
 		except host_registry.HostUnavailable:
 			result = None
 		if not result or not count_actionable_buttons(buttons.plain_markup(*result)):
-			close_multi_action_menu(chatId, messageId)
+			if not _list_left(chatId, messageId, action, host_id, 1, None):
+				close_multi_action_menu(chatId, messageId)
 			return
 
 		text, markup = result
-		edit_message_text(f"{host_label(host_id)}{text}", chatId, messageId, reply_markup=markup)
+		edit_message_text(f"{host_label(host_id)}{text}", chatId, messageId, reply_markup=markup,
+						gone=lambda: _list_left(chatId, messageId, action, host_id, 1, None))
 
-def build_back_to_level1_keyboard(action_type, chatId, messageId, marked_names=None, host_id=None, acted=(), project=None):
+def _list_left(chat_id, message_id, action, host_id, level, project):
+	"""Whether a message is no longer the list of an action, of a host or of a project of it, by what it keeps of what it is about."""
+	session = load_multi_action(chat_id, message_id)
+	return not session or (session["action"], session["host"], session["level"], session["project"]) != (action, host_id, level, project)
+
+def build_back_to_level1_keyboard(action_type, chatId, messageId, marked_names=None, host_id=None, acted=(), project=None, coming_back=False):
 	"""
 	The list of an action, painted again: coming back from a project, or after
 	acting on one of its containers.
@@ -9323,6 +9598,8 @@ def build_back_to_level1_keyboard(action_type, chatId, messageId, marked_names=N
 		messageId: Message ID for saving cache
 		marked_names: Optional set of container names already acted upon
 		acted, project: As in picker_screen
+		coming_back: Whether it takes the place of another screen, where
+			something else can have been opened meanwhile
 
 	Returns:
 		tuple: (text, markup) or None if no containers
@@ -9333,6 +9610,8 @@ def build_back_to_level1_keyboard(action_type, chatId, messageId, marked_names=N
 
 	host_id = host_id or host_registry.local_host_id()
 	containers = containers_on(host_id)
+	if coming_back and superseded(chatId, messageId):
+		return None
 
 	# None at all, or only the bot's
 	if not containers or spec.get("exclude_own") and not without_the_bot(host_id, containers)[0]:
@@ -9464,10 +9743,10 @@ def might_be_the_bot(host_id, image):
 	"""
 	Whether a container could be the bot without the bot being able to tell.
 
-	When it cannot identify itself —nothing found in /proc— an automatic
-	update could take it for any other container: stop it, and with it the
-	update halfway through. With a label that took editing the compose; from
-	a button it is one tap. Only the identification counts here, never a
+	When it cannot identify itself —nothing found in /proc— an update takes
+	it for any other container: stops it, and with it the update halfway
+	through, which left it off. So it is not updated, nor offered to be on its
+	own. Only the identification counts here, never a
 	name: one that does not match is exactly how the bot fails to recognise
 	itself. Going by the image is a guess, but it is only used to refuse.
 	"""
@@ -9646,7 +9925,10 @@ def display_containers(containers, host_id=None, names=None):
 
 	# Build summary with project count
 	project_count = len(project_containers)
-	counts = [f"{what}: {how_many}" for what, how_many in state_counts(containers)]
+	counts = []
+	for what, how_many, action in state_counts(containers):
+		said = f"{what}: {how_many}"
+		counts.append(buttons.link(said, f"hostPicker|{action}|{host_id}") if how_many and offered_containers(action, host_id, containers) else said)
 	if project_count > 0:
 		counts.append(f"📦 {get_text('status_projects')}: {project_count}")
 	updates = f"⬆️ {get_text('status_updates')}: {pending_updates}"
@@ -9957,7 +10239,8 @@ def send_ports_menu():
 
 def check_specific_port(port_number, host_id=None):
 	"""
-	Whether a port is free on one host, as (is_available, message).
+	Whether a port is free on one host, as (is_available, message, the
+	container that has it as [(reference, name)], empty when none does).
 
 	The host is not optional in meaning, only in signature: a port is taken or
 	free on a single machine. Answering about the local one while the user is
@@ -9967,18 +10250,18 @@ def check_specific_port(port_number, host_id=None):
 	try:
 		owner = manager(host_id)
 	except host_registry.HostUnavailable as e:
-		return False, host_unusable(host_id, e.reason)
+		return False, host_unusable(host_id, e.reason), []
 	try:
-		is_available, message_key, container_name = port_manager.check_port_availability(
+		is_available, message_key, container = port_manager.check_port_availability(
 			port_number, manager=owner)
 	except Exception as e:
 		warning(f"Could not check port {port_number} on {host_id}: {e}")
-		return False, host_unusable(host_id, e)
+		return False, host_unusable(host_id, e), []
 
-	if container_name:
-		return is_available, get_text(message_key, port_number, container_name)
-	else:
-		return is_available, get_text(message_key, port_number)
+	if container is not None:
+		ref = container_ref(host_id, container)
+		return is_available, get_text(message_key, port_number, named(ref, container.name)), [(ref, container.name)]
+	return is_available, get_text(message_key, port_number), []
 
 def print_donors():
 	donors = get_array_donors_online()
@@ -10273,6 +10556,20 @@ def send_split_message(text, reply_markup=None):
 		for message_id in every:
 			write_cache_item(_companions_key(sent.chat.id, message_id), [other for other in every if other != message_id])
 	return sent
+
+
+def edit_split_message(text, chat_id, message_id, reply_markup=None):
+	"""
+	Paints again, each on its own, the pieces of what send_split_message sent.
+	False, with nothing done, when it takes more of them now, or fewer.
+	"""
+	every = sorted([message_id, *companions(chat_id, message_id)])
+	pieces = split_for_telegram(text)
+	if len(pieces) != len(every):
+		return False
+	for piece, painted in zip(pieces, every):
+		edit_message_text(piece, chat_id, painted, reply_markup=reply_markup if painted == every[-1] else None)
+	return True
 
 
 def _companions_key(chat_id, message_id):
@@ -10685,12 +10982,12 @@ def announce_own_update(ref, name, versions=None):
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(InlineKeyboardButton(get_text("button_update"), callback_data=f"confirmUpdate|{ref}", style=buttons.BLUE))
 	sent = send_message(message=f'{get_text("available_update")}\n'
-						f'{by_host([(host_id, container_line(name, *(versions or store.update_versions(host_id, name) or ())))])}', reply_markup=markup)
+						f'{by_host([(host_id, container_line(name, *(versions or store.update_versions(host_id, name) or ()), opens=f"confirmUpdate|{ref}"))])}', reply_markup=markup)
 	if sent:
 		save_container_refs(sent.chat.id, sent.message_id, [(ref, name)])
 
 
-def send_update_list(pairs, header=None):
+def send_update_list(pairs, header=None, back=None):
 	"""
 	The message listing several pending updates, with a button each to tick
 	and the ones that update them: what a pass of the checks announces, what
@@ -10700,10 +10997,12 @@ def send_update_list(pairs, header=None):
 	assembled by hand drifts from the one that replaces it on the first tap.
 	`header` is its first line when it is not the fleet's: the chat is the
 	record of what was checked, and a project's list read like everyone's.
+	`back` is what goes back to the list of /checkupdate, when it was checked
+	from there: with none of its own, it went two screens back, to /start.
 	"""
 	# As they are now, for a list that is painted whole again on each tap: it
 	# says what was found, whatever has been updated since.
-	shown = {"header": header, "versions": {ref: store.update_versions(ref_host(ref), name) for ref, name in pairs}}
+	shown = {"header": header, "back": back, "versions": {ref: store.update_versions(ref_host(ref), name) for ref, name in pairs}}
 	text, markup = update_list_screen(pairs, set(), shown=shown)
 	message = send_message(message=text, reply_markup=markup)
 	if message:
@@ -10719,11 +11018,16 @@ def update_list_screen(pairs, selected, message_id=None, page=0, shown=None, at_
 	"""
 	A list of updates: its text and the buttons under it. With several hosts,
 	the containers to tick are in the text, each under its host. `shown` is what
-	it was sent with, header and versions, and `at_once` as in save_update_data.
+	it was sent with, header, versions and way back, and `at_once` as in
+	save_update_data.
 	"""
-	header, versions = ((shown or {}).get(part) for part in ("header", "versions"))
+	header, versions, back = ((shown or {}).get(part) for part in ("header", "versions", "back"))
 	page, _pages = update_keyboard_page(pairs, page)
 	markup = build_generic_keyboard(pairs, selected, message_id, "Update", page, at_once)
+	if back:
+		*rows, last = markup.keyboard
+		markup = _add_navigation(InlineKeyboardMarkup(row_width=markup.row_width, keyboard=[
+			*rows, [button for button in last if button.callback_data != "cerrar"]]), back)
 	if not spans_hosts(pairs):
 		return available_updates_text(pairs, header, versions), markup
 	start = page * UPDATE_KEYBOARD_PAGE_SIZE
@@ -10783,12 +11087,25 @@ def send_host_updates(host_id):
 	send_update_list(pairs) if pairs else say_all_updated(host_id)
 
 
+def send_host_picker(action_type, host_id):
+	"""
+	The containers of a host an action is offered for, from how many /list says
+	there are. Only its own, as in send_host_updates, and that there are none
+	left if so. Raises HostUnavailable when it does not answer.
+	"""
+	containers = containers_on(host_id)
+	if offered_containers(action_type, host_id, containers):
+		_send_picker_for_host(host_registry.host(host_id), containers, action_type, name_host=not host_registry.is_single_host())
+	else:
+		nothing_to_show(host_label(host_id) + get_text(PICKER_ACTIONS[action_type]["empty_key"]), silent=[])
+
+
 # How often, at most, the line saying how far a project's check has got is
 # repainted.
 PROJECT_CHECK_PROGRESS_EVERY = 1
 
 
-def check_project_updates(project_name, host_id=None):
+def check_project_updates(project_name, host_id=None, back=None):
 	"""
 	Checks every container of a Compose project for an update, and answers
 	once: the /updateall list with the ones that have it, or that the project
@@ -10799,7 +11116,7 @@ def check_project_updates(project_name, host_id=None):
 	are left out: the list could not update them.
 
 	A project of fifteen services on fifteen images is a minute of pulls, so
-	the line that says it is working counts them.
+	the line that says it is working counts them. `back` as in send_update_list.
 	"""
 	host_id = host_id or host_registry.local_host_id()
 	project = html.escape(str(project_name))
@@ -10819,29 +11136,32 @@ def check_project_updates(project_name, host_id=None):
 			leave_message(loading.message_id)
 
 	if pending:
-		send_update_list(pending, get_text("available_updates_project", len(pending), project))
+		send_update_list(pending, get_text("available_updates_project", len(pending), project), back)
 	elif not failed:
-		send_message(message=f'{host_label(host_id)}{get_text("already_updated_project", project)}')
+		send_message(message=f'{host_label(host_id)}{get_text("already_updated_project", project)}',
+					reply_markup=_add_navigation(InlineKeyboardMarkup(row_width=1), back) if back else None)
 	if failed:
 		names = ", ".join(html.escape(name) for name in failed)
-		send_message(message=f'{host_label(host_id)}{failure_text("error_checking_project_updates", names)}')
+		send_message(message=f'{host_label(host_id)}{failure_text("error_checking_project_updates", names)}',
+					reply_markup=_add_navigation(InlineKeyboardMarkup(row_width=1), back) if back and not pending else None)
 
 
 # Held while the whole fleet is being checked because someone asked: another
 # press would pull the same images again.
 _checking_all = threading.Lock()
 
-def check_all_updates():
+def check_all_updates(back=None):
 	"""
 	Checks every container of every host for an update now, and answers as
 	/updateall does. As the check of a project: the stopped ones too, and not
 	the ones set to be ignored.
 
 	On a thread of its own. It is minutes with a big fleet, and there are few
-	to attend whatever else is asked of the bot meanwhile.
+	to attend whatever else is asked of the bot meanwhile. `back` as in
+	send_update_list.
 	"""
 	if not _checking_all.acquire(blocking=False):
-		dead_end(get_text("checking_already"), back=None)
+		dead_end(get_text("checking_already"), back=back)
 		return
 	chat, thread = get_reply_chat_id(), getattr(_reply_context, "thread_id", None)
 	origin = pending_start_origin()
@@ -10855,24 +11175,29 @@ def check_all_updates():
 		try:
 			set_reply_context(chat, thread)
 			hand_over_start_menu(chat, origin)
-			items = [(owner, container) for entry, owner, containers in hosts_with_containers()
+			sections = hosts_with_containers()
+			items = [(owner, container) for entry, owner, containers in sections
 					for container in sort_containers_by_priority(containers, entry["id"])
 					if update_mode(entry["id"], container.name, container.labels)[0] != "ignore"]
 			progress = lambda done: get_text("checking_all_updates", f"{done}/{len(items)}")
 			pending, failed = _check_each(items, progress, loading)
+			if pending or failed:
+				# With nothing of either, say_all_updated names them.
+				failed += [f"🖥️ {host_registry.alias(entry['id'])}" for entry in unreachable_hosts(sections)]
 			if loading:
 				leave_message(loading.message_id, loading.chat.id)
 			if pending:
-				send_update_list(pending)
+				send_update_list(pending, back=back)
 			elif not failed:
-				say_all_updated()
+				say_all_updated(back=back)
 			if failed:
-				send_message(message=failure_text("error_checking_project_updates", ", ".join(html.escape(name) for name in failed)))
+				send_message(message=failure_text("error_checking_project_updates", ", ".join(html.escape(name) for name in failed)),
+							reply_markup=_add_navigation(InlineKeyboardMarkup(row_width=1), back) if back and not pending else None)
 		except Exception as e:
 			error(f"Could not check every container for updates: [{e}]")
 			if loading:
 				leave_message(loading.message_id, loading.chat.id)
-			dead_end(failure_text("error_callback_processing"), back=None)
+			dead_end(failure_text("error_callback_processing"), back=back)
 		finally:
 			_checking_all.release()
 			drop_vacant_message()
@@ -11600,6 +11925,7 @@ def _delete_message_direct(chat_id, message_id, left=None, pressed=None):
 	try:
 		if chat_id and message_id:
 			bot.delete_message(chat_id, message_id)
+			note_screen(chat_id, message_id)
 	except Exception as e:
 		# Any other error is ignored: it may have been deleted already.
 		if "can't be deleted" not in str(e).lower():
@@ -11610,6 +11936,8 @@ def _delete_message_direct(chat_id, message_id, left=None, pressed=None):
 				_edit_message_text_direct(chat_id, message_id, buttons.without_buttons(text), "html", None)
 			else:
 				_edit_message_reply_markup_direct(chat_id, message_id, None)
+			# Closed all the same: what ends later is not painted on it.
+			note_screen(chat_id, message_id)
 		except telebot.apihelper.ApiTelegramException as refused:
 			# Somebody else's message, in a group where the bot is not an
 			# administrator, is not its to edit either.
@@ -11651,12 +11979,42 @@ def _edit_message_text_direct(chat_id, message_id, text, parse_mode, reply_marku
 		debug(f"Could not edit message {message_id}: {e}")
 		raise
 
-def _paint_over_direct(chat_id, message_id, text, parse_mode, reply_markup):
+def _paint_over_direct(chat_id, message_id, text, parse_mode, reply_markup, expected=None, press=None, leaves=False):
 	"""
 	Edits a message into another one. As _edit_message_text_direct, but what is
-	already there counts as painted: only None means it has to be sent.
+	already there counts as painted: only None means it has to be sent. And
+	False that it shows another screen than `expected`, and stays: looked at
+	here, one edit at a time, because two that wait for the same slow host end
+	at once. With `leaves` it is for good, and what was kept of what it showed
+	goes, only now that it is known to: the one that lost took from the one
+	that won the list it was acting on.
 	"""
-	return _edit_message_text_direct(chat_id, message_id, text, parse_mode, reply_markup) or _painted(chat_id, message_id)
+	if expected is not None and _another_screen(chat_id, message_id, expected, press):
+		return False
+	if leaves:
+		# What it is about to show has nothing to do with a menu left open
+		# there, nor with a log being followed.
+		clear_multi_action(chat_id, message_id)
+		log_followers.drop(chat_id, message_id)
+		forget_info(chat_id, message_id)
+	edited = _edit_message_text_direct(chat_id, message_id, text, parse_mode, reply_markup) or _painted(chat_id, message_id)
+	note_screen(chat_id, message_id, press)
+	return edited
+
+def _repaint_direct(chat_id, message_id, text, parse_mode, reply_markup, screen, press, gone=None):
+	"""
+	Paints the same screen again, unless the message shows another than
+	`screen` by its turn, or `gone` says so: with others waiting before it, what
+	was looked at when it was asked for is not what there is.
+	"""
+	if gone and gone() or screen is not None and _another_screen(chat_id, message_id, screen, press):
+		return None
+	return _edit_message_text_direct(chat_id, message_id, text, parse_mode, reply_markup)
+
+def _open_screen_direct(chat_id, message_id, text, parse_mode, reply_markup, press):
+	"""Edits a message into another screen, unless something pressed later is on it already; see superseded."""
+	if press is None or screen_of(chat_id, message_id)[1][0] <= press[0]:
+		_paint_over_direct(chat_id, message_id, text, parse_mode, reply_markup, press=press)
 
 def _painted(chat_id, message_id):
 	"""Stands in for the message Telegram did not hand back, being already as asked."""
@@ -11694,6 +12052,7 @@ def send_message(chat_id=None, message=None, reply_markup=None, parse_mode="html
 	"""Sends a message using the queue (waits for result to get the message_id)"""
 	if chat_id is None:
 		chat_id = get_reply_chat_id()
+	expected = getattr(_reply_context, "pressed_screen", None)
 	# A menu opened from /start: painted on the message it was opened from,
 	# and with the way back to it.
 	menu = _claim_start_menu(chat_id, reply_markup, message)
@@ -11707,20 +12066,17 @@ def send_message(chat_id=None, message=None, reply_markup=None, parse_mode="html
 		reply_markup = _with_way_back(chat_id, over, asked_markup, elsewhere=bool(menu))
 		if menu:
 			reply_markup = add_start_back(reply_markup, menu["origin"])
-			set_start_origin(chat_id, over, menu["origin"])
-		else:
-			clear_start_origin(chat_id, over)
-		# What it is about to show has nothing to do with a menu left open
-		# there, nor with a log being followed.
-		clear_multi_action(chat_id, over)
-		log_followers.drop(chat_id, over)
-		forget_info(chat_id, over)
-		edited = message_queue.add_message(_paint_over_direct, chat_id, over, message or "", parse_mode, reply_markup, wait_for_result=True)
+		edited = message_queue.add_message(_paint_over_direct, chat_id, over, message or "", parse_mode, reply_markup,
+											expected if _pressed_message(chat_id, over) else None, pressed_by(), leaves=True, wait_for_result=True)
 		if edited:
+			if menu:
+				set_start_origin(chat_id, over, menu["origin"])
+			else:
+				clear_start_origin(chat_id, over)
 			return edited
-		# Gone, or past editing: sent as it always was.
-		clear_start_origin(chat_id, over)
-		delete_message(over, chat_id)
+		if edited is None:
+			# Gone, or past editing: sent as it always was.
+			delete_message(over, chat_id)
 	reply_markup = _with_way_back(chat_id, None, asked_markup, elsewhere=bool(menu))
 	if menu:
 		reply_markup = add_start_back(reply_markup, menu["origin"])
@@ -11735,13 +12091,14 @@ def send_message_to_notification_channel(chat_id=None, message=None, reply_marku
 	Sends a container status change notification. It goes to
 	the notification channel when one is configured, otherwise it
 	is delivered like any other message (the chat being answered, or
-	TELEGRAM_GROUP when there is no interaction going on).
+	TELEGRAM_GROUP when there is no interaction going on). In the channel the
+	bot takes no press, so the names that open something are only names.
 	"""
 	if chat_id is None:
 		chat_id = notification_channel()
 	if chat_id is None or chat_id == '':
 		return send_message(message=message, reply_markup=reply_markup, parse_mode=parse_mode, disable_web_page_preview=disable_web_page_preview)
-	return send_message(chat_id=chat_id, message=message, reply_markup=reply_markup, parse_mode=parse_mode, disable_web_page_preview=disable_web_page_preview)
+	return send_message(chat_id=chat_id, message=buttons.without_buttons(message), reply_markup=reply_markup, parse_mode=parse_mode, disable_web_page_preview=disable_web_page_preview)
 
 def send_failure(message, send=None, reply_markup=None):
 	"""Says that something went wrong, with a sound whoever it is for. `send` as in replace_message."""
@@ -11801,19 +12158,39 @@ def send_with_file(text, document, caption, reply_markup, over):
 			return edited
 	return send_document(document=document, reply_markup=reply_markup, caption=caption, over=over)
 
-def edit_message_text(text, chat_id, message_id, parse_mode="html", reply_markup=None):
-	"""Edits the text of a message using the queue (async, does not block on failure)"""
+def edit_message_text(text, chat_id, message_id, parse_mode="html", reply_markup=None, opens=False, gone=None):
+	"""
+	Edits the text of a message using the queue (async, does not block on
+	failure). With `opens` it is another screen, which is not painted on that
+	of a button pressed later; see superseded. `gone` as in _queue_repaint.
+	"""
 	reply_markup = with_start_back(chat_id, message_id, reply_markup)
-	message_queue.add_message(_edit_message_text_direct, chat_id, message_id, text, parse_mode, reply_markup, wait_for_result=False)
+	if opens:
+		_paints_its_own(chat_id, message_id)
+		message_queue.add_message(_open_screen_direct, chat_id, message_id, text, parse_mode, reply_markup, pressed_by(), wait_for_result=False)
+		return
+	_queue_repaint(chat_id, message_id, text, parse_mode, reply_markup, wait=False, gone=gone)
 
-def edit_message_text_sync(text, chat_id, message_id, parse_mode="html", reply_markup=None):
+def _queue_repaint(chat_id, message_id, text, parse_mode, reply_markup, wait, gone=None):
+	"""
+	Queues an edit that is the same screen again, for as long as it is there.
+	It is told by the one the button was on, or by `gone`, asked when its turn
+	comes: for what knows by itself what it is about, and can have been left
+	and come back to.
+	"""
+	screen = getattr(_reply_context, "pressed_screen", None) if gone is None and _pressed_message(chat_id, message_id) else None
+	if screen is None and gone is None:
+		return message_queue.add_message(_edit_message_text_direct, chat_id, message_id, text, parse_mode, reply_markup, wait_for_result=wait)
+	return message_queue.add_message(_repaint_direct, chat_id, message_id, text, parse_mode, reply_markup, screen, pressed_by(), gone, wait_for_result=wait)
+
+def edit_message_text_sync(text, chat_id, message_id, parse_mode="html", reply_markup=None, gone=None):
 	"""
 	Edits the text of a message using the queue, and waits for it: the edited
 	message, or None when it could not be edited —gone, or nothing changed.
+	`gone` as in _queue_repaint.
 	"""
 	reply_markup = with_start_back(chat_id, message_id, reply_markup)
-	return message_queue.add_message(_edit_message_text_direct, chat_id, message_id, text, parse_mode,
-									reply_markup, wait_for_result=True)
+	return _queue_repaint(chat_id, message_id, text, parse_mode, reply_markup, wait=True, gone=gone)
 
 def _pressed_rich_text(chat_id, message_id):
 	"""
@@ -11831,7 +12208,7 @@ def edit_message_reply_markup(chat_id, message_id, reply_markup):
 	if text:
 		if reply_markup is None:
 			text = buttons.without_buttons(text)
-		message_queue.add_message(_edit_message_text_direct, chat_id, message_id, text, "html", reply_markup, wait_for_result=False)
+		_queue_repaint(chat_id, message_id, text, "html", reply_markup, wait=False)
 		return
 	message_queue.add_message(_edit_message_reply_markup_direct, chat_id, message_id, reply_markup, wait_for_result=False)
 
@@ -11840,7 +12217,7 @@ def edit_message_reply_markup_sync(chat_id, message_id, reply_markup):
 	reply_markup = with_start_back(chat_id, message_id, reply_markup)
 	text = _pressed_rich_text(chat_id, message_id)
 	if text:
-		return message_queue.add_message(_edit_message_text_direct, chat_id, message_id, text, "html", reply_markup, wait_for_result=True)
+		return _queue_repaint(chat_id, message_id, text, "html", reply_markup, wait=True)
 	return message_queue.add_message(_edit_message_reply_markup_direct, chat_id, message_id, reply_markup, wait_for_result=True)
 
 def self_update_running(client):
@@ -11905,8 +12282,10 @@ def delete_updater():
 			container.remove()
 			previous = store.state_get("self_update_from")
 			store.state_set("self_update_from", None)
+			own = own_container()
+			own_ref = make_ref(own[0], own[1]) if own else None
 			result = update_result_text(host_registry.local_host_id(), own_container_name(),
-										previous if updated else None, VERSION if updated and previous else None, ok=updated)
+										previous if updated else None, VERSION if updated and previous else None, ok=updated, ref=own_ref)
 			with sounding(not updated):
 				send_message(message=f"{result}\n{folded(get_text('container_last_logs'), why)}" if why else result)
 			local_manager().client.images.remove(updater_image)
@@ -11958,7 +12337,7 @@ def check_own_container():
 				f"{CONTAINER_NAME} on the local host")
 		return
 	warning("Could not identify my own container, and CONTAINER_NAME is not set: "
-			"I will not stop myself from being stopped or deleted from my own menus")
+			"I cannot update myself, and I will not stop myself from being stopped or deleted from my own menus")
 
 def get_my_architecture(host_id=None):
 	"""
@@ -12049,9 +12428,9 @@ def get_docker_tags_from_DockerHub(repo_name, host_id=None):
 		tags = data.get('results', [])
 		filtered_tags = []
 		for tag in tags:
-			images = tag.get('images', [])
-			for image in images:
-				if image['architecture'] == architecture:
+			# None, and not empty, for one whose images are not there any more.
+			for image in tag.get('images') or []:
+				if image.get('architecture') == architecture:
 					filtered_tags.append(tag['name'])
 					break
 

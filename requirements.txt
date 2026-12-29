@@ -1,5 +1,5 @@
 requests==2.34.2
-pyTelegramBotAPI==4.38.0
+pyTelegramBotAPI==4.38.1
 docker==7.2.0
 PyYAML==6.0.5
 croniter==8.0.1

@@ -431,7 +431,7 @@ def test_a_container_that_publishes_a_range_is_not_skipped():
 		ports = port_manager.PortManager(lambda: local)
 		ports._is_port_available = lambda port: True
 		for port in (8000, 8005, 8010, 8443):
-			assert ports.check_port_availability(port) == (False, "ports_used_by_container", "web"), port
+			assert ports.check_port_availability(port) == (False, "ports_used_by_container", web), port
 		assert ports.check_port_availability(8011) == (True, "ports_available", None)
 		# El generador tampoco da uno del rango.
 		assert ports.get_random_available_port(8000, 8011, max_attempts=200) == 8011
@@ -447,7 +447,8 @@ def test_a_remote_host_is_answered_from_its_own_bindings():
 	"""
 	root = _two_hosts()
 	try:
-		nas = _host("h_nas", [_bound("plex", {"32400/tcp": [{"HostIp": "", "HostPort": "8080"}]})])
+		plex = _bound("plex", {"32400/tcp": [{"HostIp": "", "HostPort": "8080"}]})
+		nas = _host("h_nas", [plex])
 		local = _host("h_local", [])
 		ports = port_manager.PortManager(lambda: local)
 		# Aquí todo está ocupado: lo que conteste del nas no puede salir de aquí.
@@ -455,7 +456,7 @@ def test_a_remote_host_is_answered_from_its_own_bindings():
 		ports._is_port_available = lambda port: bound_here.append(port) or False
 
 		assert ports.check_port_availability(9000, manager=nas) == (True, "ports_available", None)
-		assert ports.check_port_availability(8080, manager=nas) == (False, "ports_used_by_container", "plex")
+		assert ports.check_port_availability(8080, manager=nas) == (False, "ports_used_by_container", plex)
 		assert ports.get_random_available_port(8080, 8081, max_attempts=200, manager=nas) == 8081
 		assert bound_here == [], f"se ha mirado esta máquina para el nas: {bound_here}"
 

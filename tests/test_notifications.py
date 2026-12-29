@@ -70,7 +70,7 @@ def _monitor():
 	monitor = dcb.DockerEventMonitor("h_local")
 	monitor._schedule = _Clock().schedule
 	announced = []
-	monitor._announce = lambda message, detail=None, **kw: announced.append(message)
+	monitor._announce = lambda message, detail=None, **kw: announced.append(dcb.buttons.without_buttons(message))
 	original = dcb.host_registry.client
 	dcb.host_registry.client = lambda host_id: client
 	return monitor, announced, client, lambda: setattr(dcb.host_registry, "client", original)
@@ -227,12 +227,12 @@ def test_a_manual_stop_is_confirmed_when_the_monitor_will_not_say_it():
 		assert sent == [], sent
 		_level("app", "problems")
 		manager.start_container("abc12", "app")
-		assert sent == [dcb.get_text("started_container", "app")], sent
+		assert sent == [dcb.get_text("started_container", dcb.named("h_local:abc12", "app"))], sent
 		sent.clear()
 		_cleanup()
 		container.labels = {dcb.LABEL_NOTIFICATIONS: "none"}
 		manager.stop_container("abc12", "app")
-		assert sent == [dcb.get_text("stopped_container", "app")], sent
+		assert sent == [dcb.get_text("stopped_container", dcb.named("h_local:abc12", "app"))], sent
 		# A scheduled one never was, and is not.
 		sent.clear()
 		manager.restart_container("abc12", "app", from_schedule=True)

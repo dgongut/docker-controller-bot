@@ -63,6 +63,7 @@ def inspect_of(listed):
 	return {
 		"Id": listed["Id"],
 		"Name": listed["Names"][0],
+		"Created": "2023-11-14T22:13:20.5Z",
 		"Image": listed["ImageID"],
 		"State": state,
 		"Config": {"Image": listed["_image"], "Labels": dict(listed["Labels"]), "Healthcheck": {"Test": ["CMD", "true"]} if health else None},
@@ -133,6 +134,9 @@ class FakeClient:
 	def __init__(self, daemon):
 		self.api = daemon
 		self.containers = ContainerCollection(client=self)
+
+	def info(self):
+		return {"Architecture": "aarch64"}
 
 
 def fourteen(moved=0):

@@ -104,7 +104,7 @@ def updates_list(updates, ticked=0):
 
 def updated(updates):
 	return (dcb.get_text("updated_batch", len(updates), len(updates)) + "\n"
-			+ formatting.by_host([(host, formatting.container_line(name, old, new)) for host, name, old, new in updates]))
+			+ formatting.by_host([(host, formatting.container_line(name, old, new, opens="open")) for host, name, old, new in updates]))
 
 
 def crash_and_start():

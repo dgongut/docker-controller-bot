@@ -64,7 +64,7 @@ class Chat:
 	does: pressing a button of a message on screen, or typing.
 	"""
 
-	PATCHED = ("send_message", "delete_message", "edit_message_reply_markup", "send_document",
+	PATCHED = ("send_message", "delete_message", "edit_message_text", "edit_message_reply_markup", "send_document",
 				"send_message_to_notification_channel", "answer_callback_quietly")
 
 	def __init__(self):
@@ -83,6 +83,7 @@ class Chat:
 		dcb.send_message = self._send
 		dcb.delete_message = lambda message_id, chat_id=None, left=None: self.deleted.append(message_id)
 		dcb.edit_message_reply_markup = self._edit
+		dcb.edit_message_text = self._paint
 		dcb.send_document = lambda **kw: self.documents.append(kw) or MagicMock()
 		dcb.send_message_to_notification_channel = lambda **kw: self.notices.append(kw.get("message"))
 		dcb.answer_callback_quietly = lambda *a, **k: None
@@ -113,6 +114,10 @@ class Chat:
 	def _edit(self, chat_id, message_id, reply_markup):
 		self._check(self.messages[message_id][0], reply_markup)
 		self.messages[message_id][1] = reply_markup
+
+	def _paint(self, text, chat_id, message_id, reply_markup=None, **kw):
+		self._check(text, reply_markup)
+		self.messages[message_id] = [text, reply_markup]
 
 	@property
 	def last(self):
@@ -445,15 +450,54 @@ def test_removing_a_host_warns_about_its_tasks_and_switches_them_off():
 		assert [task["name"] for task in manager.on_host("h_nas")] == ["Limpieza nas"]
 		question, _markup = dcb.build_settings_host_remove("h_nas")
 		assert "Limpieza nas" in question and "Reinicio local" not in question and "Silencio" not in question
-		original = dcb.render_settings
-		dcb.render_settings = lambda *a, **k: None
+		original, said = dcb.render_settings, []
+		dcb.render_settings = lambda *a, prefix=None: said.append(prefix)
 		try:
 			callbacks.cb_settingsHostRemoveConfirm(tb._update_ctx("settingsHostRemoveConfirm", ADMIN, 2, value="h_nas"))
 		finally:
 			dcb.render_settings = original
-		assert any("Limpieza nas" in sent for sent in chat.texts()), chat.texts()
+		assert text("settings_host_removed", "nas") in said[0] and "Limpieza nas" in said[0] and chat.texts() == [], (said, chat.texts())
 	assert manager.get(nas["id"])["enabled"] is False
 	assert len(manager.all()) == 4
+	_clear()
+
+
+def test_one_minute_that_fails_does_not_stop_the_scheduler():
+	"""Nothing would run any more, and nothing would say so. And each lap wakes up at the start of a minute, however long the one before took."""
+	class Over(Exception):
+		pass
+	scheduler, laps, slept = schedules.Scheduler(), [], []
+	def tick(now):
+		laps.append(now)
+		raise RuntimeError("no space left on device")
+	def sleep(seconds):
+		slept.append((time.time() + seconds) % 60)
+		if len(slept) == 3:
+			raise Over
+	scheduler._tick, scheduler._run_reboot_tasks = tick, lambda: laps.append("al arrancar")
+	original, schedules.time.sleep = schedules.time.sleep, sleep
+	try:
+		scheduler.run()
+	except Over:
+		pass
+	finally:
+		schedules.time.sleep = original
+	assert laps[0] == "al arrancar" and len(laps) == 4, laps
+	assert all(0.4 < second < 0.7 for second in slept), slept
+
+
+def test_a_task_deleted_while_it_is_edited_says_so():
+	"""By another administrator: the answer had nothing to go on, and the question went on taking what was typed."""
+	_clear()
+	task = _task(name="copia", container="nginx")
+	with Fleet(), Chat() as chat:
+		schedules.send_menu()
+		chat.press(f"schedOpen|{task['id']}")
+		chat.press(f"schedField|{task['id']}|name")
+		manager.delete(task["id"])
+		chat.type("otra")
+		assert text("error_invalid_selection") in chat.last and schedules.load_state(ADMIN) is None, chat.last
+		assert "schedMenu" in chat.data(), chat.data()
 	_clear()
 
 
@@ -567,8 +611,7 @@ def test_creating_a_task_asks_what_its_action_needs_in_order_and_saves_it():
 		assert confirmation.startswith(text("schedule_confirm_title"))
 		assert _labels_in_order(confirmation, ("name", "cron", "action", "container", "host", "command", "show_output"))
 		chat.press("schedConfirm")
-		assert any(text("schedule_added_success", "copia diaria") == sent for sent in chat.texts())
-		assert chat.last.startswith(text("schedule_menu_title"))
+		assert chat.last.startswith(text("schedule_added_success", "copia diaria")) and text("schedule_menu_title") in chat.last, "en un solo mensaje"
 	[task] = manager.all()
 	assert {key: task[key] for key in ("name", "cron", "action", "container", "host", "command", "show_output", "enabled")} == {
 		"name": "copia diaria", "cron": "0 3 * * *", "action": "exec", "container": "plex", "host": "h_nas",
@@ -707,14 +750,15 @@ def test_cancelling_forgets_the_question():
 
 def test_the_containers_offered_are_every_hosts_but_never_the_bot():
 	with Fleet(containers={"h_local": [dcb.CONTAINER_NAME, "nginx"], "h_nas": ["plex"]}), Chat() as chat:
-		assert sorted(found[:2] for found in schedules.containers()) == [["h_local", "nginx"], ["h_nas", "plex"]]
+		assert sorted(found[:2] for found in schedules.containers(dcb.hosts_with_containers())) == [["h_local", "nginx"], ["h_nas", "plex"]]
 		_start(chat, action="restart")
 		labels = [label for label, data in chat.buttons() if data.startswith("schedAnswer|")]
 		assert sorted(label.partition(" ")[2] for label in labels) == ["nginx · casa", "plex · nas"], labels
 	with Fleet(hosts=[tb.HOST_FIXTURE[0]], containers={"h_local": []}), Chat() as chat:
 		_start(chat, action="restart")
-		assert chat.last == text("error_no_containers_available")
-		assert schedules.load_state(ADMIN) is None
+		# With what was already answered kept, and what to do asked again.
+		assert text("error_no_containers_available") in chat.last and "schedAnswer|restart" in chat.data(), chat.last
+		assert schedules.load_state(ADMIN)["asking"] == "action"
 	_clear()
 
 
@@ -891,7 +935,7 @@ def test_editing_a_container_moves_its_host_with_it():
 		chat.press(f"schedField|{task['id']}|container")
 		assert f"{text('current_value')}: nginx" in chat.last
 		chat.press(chat.labelled("plex"))
-		assert text("schedule_updated_success", "copia") in chat.texts()
+		assert chat.last.startswith(text("schedule_updated_success", "copia")), chat.last
 		assert f"schedField|{task['id']}|container" in chat.data(), "vuelve a los detalles de la tarea"
 	edited = manager.get(task["id"])
 	assert (edited["container"], edited["host"]) == ("plex", "h_nas"), edited
@@ -1016,7 +1060,6 @@ def test_a_task_on_a_removed_host_cannot_be_switched_on():
 		manager.update(prune["id"], enabled=True)
 		chat.press(f"schedSwitch|{prune['id']}|off", message_id=1)
 		assert manager.get(prune["id"])["enabled"] is False, "apagarla nunca se niega"
-		assert text("schedule_disabled", "Limpieza") in chat.texts()
 		manager.update(prune["id"], host="h_local")
 		chat.press(f"schedSwitch|{prune['id']}|on", message_id=1)
 		assert manager.get(prune["id"])["enabled"] is True
@@ -1047,8 +1090,7 @@ def test_deleting_asks_first():
 		assert manager.get(task["id"]), "borrada sin confirmar"
 		chat.press(f"schedDeleteYes|{task['id']}")
 		assert manager.all() == []
-		assert text("schedule_deleted", "copia &lt;db&gt;") in chat.texts()
-		assert chat.last.startswith(text("schedule_menu_title"))
+		assert chat.last.startswith(text("schedule_deleted", "copia &lt;db&gt;")) and text("schedule_menu_title") in chat.last, "en un solo mensaje"
 		chat.press(f"schedDeleteYes|{task['id']}", message_id=1)
 		assert chat.last == text("error_invalid_selection")
 	_clear()
@@ -1085,7 +1127,7 @@ def test_what_is_done_from_the_menu_goes_back_to_the_menu():
 		with Fleet(), Chat() as chat:
 			schedules.send_menu()
 			chat.press(f"schedMenuSwitch|{task['id']}|off")
-			assert not manager.get(task["id"])["enabled"] and text("schedule_disabled", task["name"]) in chat.texts()
+			assert not manager.get(task["id"])["enabled"] and len(chat.order) == 1 and chat.deleted == [], "en el mismo mensaje"
 			assert chat.last.startswith(text("schedule_menu_title")) and f"schedMenuSwitch|{task['id']}|on" in chat.data()
 			chat.press(f"schedMenuRun|{task['id']}")
 			assert ran == [5] and chat.last.startswith(text("schedule_menu_title")), chat.last
@@ -1233,7 +1275,10 @@ def test_a_missing_container_is_skipped_and_said_once_until_it_is_back():
 		containers["h_local"].append("nginx")
 		assert scheduler.run_task(task) == "ok"
 		assert scheduler.run_task(task) == "ok"
-		assert chat.notices[1:] == [text("schedule_container_back", "Reinicio", "nginx")], chat.notices
+		# Its name opens it, now that there is one.
+		back = chat.notices[1]
+		assert len(chat.notices) == 2 and "open|h_local:" in back, chat.notices
+		assert dcb.buttons.without_buttons(back) == text("schedule_container_back", "Reinicio", "nginx"), back
 		assert [call[0] for call in recorder.actions()] == ["restart", "restart"]
 
 		# Pointed at another container that is not there either: said afresh.

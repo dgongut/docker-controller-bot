@@ -79,6 +79,22 @@ def test_a_mount_that_merely_looks_like_a_container_is_ignored():
     assert own_container.candidates(path, NOWHERE) == [real]
 
 
+def test_a_docker_inside_another_is_told_from_the_volume_it_is_kept_in():
+    """
+    As read in one: an anonymous volume is 64 hex characters as well, and
+    comes first in the path. Nested in cgroup v1, the outer container does.
+    """
+    volume, real = "3b" * 32, "d6" * 32
+    path = os.path.join(harness.tempdir(), "mountinfo_nested")
+    io.open(path, "w", encoding="utf-8").write("".join(
+        f"{number} 183 254:1 /docker/volumes/{volume}/_data/containers/{real}/{name} /etc/{name} rw - ext4 /dev/vda1 rw\n"
+        for number, name in enumerate(("resolv.conf", "hostname", "hosts"), 194)))
+    assert own_container.candidates(path, NOWHERE) == [real]
+    path = os.path.join(harness.tempdir(), "cgroup_nested")
+    io.open(path, "w", encoding="utf-8").write(f"11:name=systemd:/docker/{volume}/docker/{real}\n")
+    assert own_container.candidates(NOWHERE, path) == [real]
+
+
 def test_nothing_to_find_is_answered_with_nothing():
     """Outside a container there is no id, and that is not an error."""
     assert own_container.candidates(NOWHERE, NOWHERE) == []

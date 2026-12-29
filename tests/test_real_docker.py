@@ -617,6 +617,11 @@ def _ref(core, container):
 	return core.make_ref(core.host_registry.local_host_id(), container.id[:core.CONTAINER_ID_LENGTH])
 
 
+def _opens(core, name):
+	"""A name in the result of an update: it opens the container it left, not the one it was asked for."""
+	return core.buttons.link(name, f"open|{_ref(core, client.containers.get(name))}")
+
+
 COMPOSE = f"""
 name: dcbtest
 services:
@@ -774,7 +779,7 @@ def test_a_single_update_through_the_bot_ends_in_its_summary():
 		core.update_container(_ref(core, container), container.name)
 		# The test image is called `app` and sets APP_VERSION: the variable
 		# named after the image, which is how official images say it.
-		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{container.name}</td>"
+		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{_opens(core, container.name)}</td>"
 							"<td>1 → <b>2</b></td></tr>\n</table>"), sent
 		assert fetch("single").id != container.id
 	finally:
@@ -1193,6 +1198,40 @@ def test_what_the_bot_shares_a_network_with_is_not_updated():
 		cleanup()
 
 
+def test_one_that_might_be_the_bot_is_not_updated_when_the_bot_does_not_know_itself():
+	"""It was stopped as any other, and the bot with it: off, until someone started it by hand."""
+	image = f"{REGISTRY}/dcbtest/docker-controller-bot"
+	_setup()
+	core, sent = _load()
+	ids, name = core.own_container_ids, core.CONTAINER_NAME
+	core.own_container_ids, core.CONTAINER_NAME = lambda *args: [], None
+	core.forget_own_container()
+	try:
+		publish("1")
+		publish("1", image=image)
+		container = client.containers.run(f"{image}:latest", name=f"{PREFIX}maybe", detach=True, labels=LABEL)
+		other = run("other")
+		publish("2", image=image)
+		publish("2")
+		core.update_containers([(_ref(core, container), container.name), (_ref(core, other), other.name)])
+		assert fetch("maybe").id == container.id and fetch("maybe").status == "running", sent
+		assert fetch("other").id != other.id, "los demás sí"
+		assert core.get_text("error_update_maybe_the_bot", "").split("\n")[1] in sent[-1], sent[-1]
+		# Nor does a pass try it, to be turned down every time: it is announced.
+		client.containers.get(container.name).remove(force=True)
+		publish("1", image=image)
+		client.containers.run(f"{image}:latest", name=f"{PREFIX}maybe", detach=True, labels=dict(LABEL, **{"DCB-Auto-Update": ""}))
+		publish("2", image=image)
+		monitor = core.DockerUpdateMonitor()
+		sent.clear()
+		monitor._check_fleet(cold_cache=False)
+		assert monitor._auto_targets == [] and any(core.get_text("available_updates", 1) in (said or "") for said in sent), sent
+	finally:
+		core.own_container_ids, core.CONTAINER_NAME = ids, name
+		core.forget_own_container()
+		cleanup()
+
+
 def test_a_batch_with_a_vpn_and_what_runs_behind_it_updates_both():
 	"""
 	Updating `vpn` recreates `app`, so `app`'s reference in the batch points
@@ -1530,7 +1569,7 @@ def test_an_update_says_which_version_it_goes_from_and_to():
 
 		sent.clear()
 		core.update_container(ref, container.name)
-		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{container.name}</td>"
+		assert sent[-1] == (core.get_text("updated_one") + f"\n<table>\n<tr><td>{_opens(core, container.name)}</td>"
 							"<td>1.4.2 → <b>2.0.0</b></td></tr>\n</table>"), sent[-1]
 	finally:
 		cleanup()
@@ -1545,7 +1584,8 @@ def test_with_extended_messages_the_result_says_the_versions_too():
 		container = run("versioned-ext")
 		publish("2", _versioned("3.2"))
 		core.update_container(_ref(core, container), container.name)
-		expected = core.update_result_text(core.host_registry.local_host_id(), container.name, "3.1", "3.2")
+		expected = core.update_result_text(core.host_registry.local_host_id(), container.name, "3.1", "3.2",
+										   ref=_ref(core, client.containers.get(container.name)))
 		assert expected in sent, sent
 	finally:
 		core.store.set("bot.extended_messages", False)
@@ -1562,7 +1602,7 @@ def test_the_event_monitor_says_why_a_container_stopped_and_when_it_is_unhealthy
 	core, _ = _load()
 	monitor = core.DockerEventMonitor(core.host_registry.local_host_id())
 	announced = []
-	monitor._announce = lambda message, detail=None, **kw: announced.append((message, detail))
+	monitor._announce = lambda message, detail=None, **kw: announced.append((core.buttons.without_buttons(message), detail))
 	reader = threading.Thread(target=monitor.detectar_eventos_contenedores, daemon=True)
 	try:
 		reader.start()
@@ -1815,7 +1855,7 @@ def test_a_restart_from_the_bot_is_told_once_with_the_real_events():
 	monitor = core.DockerEventMonitor(host)
 	told = []
 	original = core.send_message, core.send_message_to_notification_channel
-	core.send_message = core.send_message_to_notification_channel = lambda chat_id=None, message=None, **kw: told.append(message)
+	core.send_message = core.send_message_to_notification_channel = lambda chat_id=None, message=None, **kw: told.append(core.buttons.without_buttons(message))
 	reader = threading.Thread(target=monitor.detectar_eventos_contenedores, daemon=True)
 	on_the_host = lambda command: client.containers.run(BASE, command, remove=True, volumes={"/tmp": {"bind": "/host", "mode": "rw"}})
 	folder = f"{PREFIX}goes-away"
@@ -1856,7 +1896,7 @@ def test_starting_a_paused_container_resumes_it():
 		assert owner.start_container(container.short_id, container.name) is None
 		container.reload()
 		assert container.status == "running", container.status
-		assert sent == [core.get_text("resumed_container", container.name)], sent
+		assert sent == [core.get_text("resumed_container", _opens(core, container.name))], sent
 	finally:
 		cleanup()
 
@@ -1898,7 +1938,7 @@ def test_the_monitor_hears_through_its_filter_what_it_reads():
 	host_registry.reset()
 	monitor = core.DockerEventMonitor("h_local")
 	announced, received = [], []
-	monitor._announce = lambda message, detail=None, **kw: announced.append(message)
+	monitor._announce = lambda message, detail=None, **kw: announced.append(core.buttons.without_buttons(message))
 	handle = monitor._handle_event
 	monitor._handle_event = lambda event: received.append(event.get("Action", "")) or handle(event)
 	thread = threading.Thread(target=monitor.detectar_eventos_contenedores, daemon=True)

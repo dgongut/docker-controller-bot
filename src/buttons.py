@@ -99,6 +99,16 @@ def link(text, callback_data):
 	return _tag(InlineKeyboardButton(str(text), callback_data=callback_data, style=LINK))
 
 
+def link_text(text, callback_data):
+	"""
+	What the only container named in a text is called there, when tapping it
+	sends `callback_data`; None when not, or when it names several: that is a
+	list, which can say a service and not its container.
+	"""
+	named = [(attributes, says) for attributes, says in _BUTTON.findall(text or "") if f'style="{LINK}" data="open|' in attributes]
+	return next((html.unescape(says) for attributes, says in named if len(named) == 1 and f'data="{html.escape(callback_data)}"' in attributes), None)
+
+
 def row(buttons, about=None):
 	"""
 	A row of buttons between two parts of a text. `about` is what they are

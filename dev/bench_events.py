@@ -50,7 +50,7 @@ def run(mode):
 
 	monitor = dcb.DockerEventMonitor("h_local")
 	announced = []
-	monitor._announce = lambda message, detail=None: announced.append(message)
+	monitor._announce = lambda message, detail=None, **kw: announced.append(message)
 	received = [0]
 	handle = monitor._handle_event
 
@@ -93,7 +93,7 @@ def handler(count=100_000):
 	for i in range(200):
 		store.set_container_notification_level("h_local", f"set{i}", "problems")
 	monitor = dcb.DockerEventMonitor("h_local")
-	monitor._announce = lambda message, detail=None: None
+	monitor._announce = lambda message, detail=None, **kw: None
 	monitor._schedule = lambda delay, fn: threading.Timer(3600, fn)
 	print(f"{'per event, start':<28}{'µs':>8}")
 	for title, name, labels in (("no setting", "plain", {}),

@@ -441,7 +441,7 @@ def test_a_reconnection_asks_for_what_it_missed_and_skips_what_it_saw():
 	store.set("hosts", ONE_HOST)
 	monitor = dcb.DockerEventMonitor("h_local")
 	announced = []
-	monitor._announce = lambda message, **kw: announced.append(message)
+	monitor._announce = lambda message, **kw: announced.append(dcb.buttons.without_buttons(message))
 	now = int(time.time())
 	seen = {"Type": "container", "Action": "start", "timeNano": now * 10**9,
 			"Actor": {"Attributes": {"name": "plex"}}}
@@ -532,7 +532,7 @@ def test_the_monitor_hands_kills_to_the_tracker_and_announces_nothing():
 	store.set("hosts", ONE_HOST)
 	monitor = dcb.DockerEventMonitor("h_local")
 	announced = []
-	monitor._announce = lambda message, **kw: announced.append(message)
+	monitor._announce = lambda message, **kw: announced.append(dcb.buttons.without_buttons(message))
 	event = {"Type": "container", "Actor": {"Attributes": {"name": "app"}}}
 	for _ in range(5):
 		monitor._handle_event(dict(event, Action="kill"))
@@ -551,7 +551,7 @@ def test_live_events_slightly_out_of_order_are_all_reported():
 	store.set("hosts", ONE_HOST)
 	monitor = dcb.DockerEventMonitor("h_local")
 	announced = []
-	monitor._announce = lambda message, **kw: announced.append(message)
+	monitor._announce = lambda message, **kw: announced.append(dcb.buttons.without_buttons(message))
 	base = {"Type": "container", "Action": "start"}
 	for name, stamp in (("web", 1_000_000_002), ("db", 1_000_000_001), ("cache", 1_000_000_002)):
 		monitor._handle_event(dict(base, timeNano=stamp, Actor={"Attributes": {"name": name}}))
@@ -607,7 +607,7 @@ def _monitor_with_logs(logs="", health_output=""):
 	store.set("hosts", ONE_HOST)
 	monitor = dcb.DockerEventMonitor("h_local")
 	announced = []
-	monitor._announce = lambda message, detail=None, **kw: announced.append((message, detail))
+	monitor._announce = lambda message, detail=None, **kw: announced.append((dcb.buttons.without_buttons(message), detail))
 	monitor._last_logs = lambda container_id: dcb.log_excerpt(logs)
 	monitor._last_health_output = lambda container_id: dcb.log_excerpt(health_output)
 	return monitor, announced
@@ -877,7 +877,7 @@ def test_stopping_one_that_waits_to_start_again_is_told_by_whoever_stops_it():
 	container.labels = {}
 	told, forgotten = [], []
 	original = dcb.tell_in_place, dcb.event_monitors.forget_loop, dcb.is_own_container
-	dcb.tell_in_place = lambda host_id, name, labels, key, asked=False, restart=False: told.append((name, key, asked))
+	dcb.tell_in_place = lambda ref, name, labels, key, asked=False, restart=False: told.append((name, key, asked))
 	dcb.event_monitors.forget_loop = lambda host_id, name: forgotten.append((host_id, name))
 	dcb.is_own_container = lambda *a: False
 	try:
@@ -922,7 +922,7 @@ def test_what_is_replayed_says_when_it_happened():
 	monitor = dcb.DockerEventMonitor("h_local")
 	monitor._last_logs = lambda container_id: None
 	announced = []
-	monitor._announce = lambda message, at=None, **kw: announced.append((message, at))
+	monitor._announce = lambda message, at=None, **kw: announced.append((dcb.buttons.without_buttons(message), at))
 	now = int(time.time())
 	monitor._listening_since = now - 590
 	crashes = [dict(_event("die", exitCode="1"), timeNano=(now - ago) * 10**9) for ago in (580, 340, 100)]
@@ -959,7 +959,7 @@ def test_what_goes_on_after_a_mute_is_told_when_it_ends():
 		assert sent == [], sent
 		store.state_set("mute_until", 0)
 		dcb.say_what_was_kept()
-		said = [title_of(message) for message in sent]
+		said = [title_of(dcb.buttons.without_buttons(message)) for message in sent]
 		sent.clear()
 		return said
 	try:
